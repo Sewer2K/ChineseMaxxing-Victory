@@ -2,7 +2,7 @@
 
 > **ChineseMaxxing-Victory:** this is the user's tuned fork for an RTX 5060 /
 > 16 GB PC. See [docs/CHINESEMAXXING.md](docs/CHINESEMAXXING.md) for the final
-> changes and the `victory-play.cmd mapruns widemerge` test configuration.
+> changes and the measured-best default launcher configuration.
 > The game executable is kept original; all shipped changes are in the layer
 > source and portable launchers.
 

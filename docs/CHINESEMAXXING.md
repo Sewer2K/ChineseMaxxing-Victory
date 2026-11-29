@@ -23,21 +23,28 @@ only the pieces listed below. No game assets are included.
 2. **Portable launcher.** `scripts/portable/victory-play.cmd` and
    `victory-shaders.cmd` run from the game folder. They keep paths on E:, force
    `VICTORY_HOST_WAVE=32` and DLSS Quality through `--set`, and offer words such
-   as `framegen`, `preload` and the A/B switches `mapruns` and `widemerge`.
-   The smoothest tested configuration is
-   `victory-play.cmd mapruns widemerge`.
+   as `framegen` and `preload`. The four measured-best CPU/copy switches are
+   **on by default** (`VICTORY_MAP_RUNS=1`, `VICTORY_WIDE_MERGE=1`,
+   `VICTORY_JOIN_PARTS=16`, `VICTORY_JOIN_LISTS=128`), so plain
+   `victory-play.cmd` is the tuned configuration. Graphics are untouched.
 3. **E: by default.** `victory-core/config.rs`, `apps/victory/src/play.rs` and
    `host/menu.rs` use `E:\victory` for cache, saves and settings so nothing game
    related is written to C:.
 4. **Title-only XMem accounting.** `victory-hle/src/modules/xmem.rs` reports
    the title's own usage rather than the whole process commit.
-5. **Launcher A/B switches** for the copy/mapping path:
-   * `mapruns` sets `VICTORY_MAP_RUNS=1`, mapping runs of consecutive 64 KiB
-     pages through one host view instead of one view per page.
-   * `widemerge` sets `VICTORY_WIDE_MERGE=1`, merging shader writes into title
-     memory on several threads.
-   Both existed in the layer but were off; the launcher exposes them without
-   source changes. With both on, long stutter spikes were much reduced.
+5. **Launcher A/B switches** for the copy/mapping path, all on by default:
+   * `nomapruns` turns off `VICTORY_MAP_RUNS=1`, which maps runs of consecutive
+     64 KiB pages through one host view instead of one view per page.
+   * `nowidemerge` turns off `VICTORY_WIDE_MERGE=1`, which merges shader writes
+     into title memory on several threads.
+   * `nojoinparts` drops `VICTORY_JOIN_PARTS=16` back to 8; `nojoinlists` drops
+     `VICTORY_JOIN_LISTS=128` back to 48.
+   * `join256` and `slot512` are further A/B candidates; both measured worse
+     than the defaults in full runs and are kept only for experiments.
+   These existed in the layer but were off; the launcher exposes them without
+   source changes. With all four on, long stutter spikes were much reduced and
+   settled in-game frames measured ~21-22 fps median (~45-47 ms) versus
+   ~16-17 fps (~60 ms) before.
 6. **Prewarm/preload workflow.** `victory-shaders.cmd` / `play --preload` and
    `victory.exe warm --used` are used before play. They produced 3,800 warmed
    pipelines and 15,958/15,978 cached load-time pipelines on this machine.
@@ -56,12 +63,26 @@ only the pieces listed below. No game assets are included.
   fork's original 500 ms budget and panic protection.
 * **ICONIC's VRAM rewrite and shader translator changes**: not ported. The VRAM
   rules target 12/16 GB cards; this card has 8 GB.
+* **More wide-refresh threads / spin** (`wide6`, `widespin`): slower and made a
+  boat green; removed.
+* **`VICTORY_JOIN_LISTS=256`**: slower in-game (19.8 vs 21.3 fps median) with
+  more >100 ms windows; reverted to 128.
+* **`VICTORY_SLOT_EVICT_MB=512`**: appeared faster only because the tested
+  stretch had ~1,080 draws/frame versus ~2,000-2,400 in the default runs;
+  aggregate in-game was slower (20.3 vs 21.3 fps) with more >100 ms windows.
+  Reverted to the default 256 MB cap.
 
 ## Tools and notes
 
 * `tools/game_patcher.py` — byte-checked, reversible game-exe patcher. Always
   run `--verify` first; backups live under `E:\game-backups`.
 * `tools/static_analyzer.py` — Python-only PE/capstone index (no Ghidra).
+* `tools/stutter_compare.py` — sampled-window frame-time comparison across
+  run logs (>33/50/100/200/1000 ms, prep and copy-back medians).
+* `tools/timeline.py` — per-minute frame-time breakdown to separate area
+  transitions from settled play.
+* `tools/settled_compare.py` — comparison restricted to settled windows, with
+  draws/frame shown so lighter scenes are not mistaken for a faster build.
 * `docs/analysis/` — reports on the static analysis, fork comparisons and the
   memory experiments.
 

@@ -21,8 +21,13 @@ rem   victory-play.cmd raytracing      the title's ray-traced indirect light (sl
 rem   victory-play.cmd nohud           no F3 numbers at the start (F3 toggles them either way)
 rem   victory-play.cmd preload         translate every shader first, then start (a while, once)
 rem   victory-play.cmd pagefile        A/B: use the old pagefile-backed XMem sections instead of sparse files on E:
-rem   victory-play.cmd mapruns         A/B: map runs of consecutive 64 KiB pages through one host view
-rem   victory-play.cmd widemerge       A/B: merge shader writes into title memory on several threads
+rem The four CPU/copy switches below are ON by default (the best measured on this PC).
+rem   victory-play.cmd nomapruns       A/B: turn off map-runs view mapping
+rem   victory-play.cmd nowidemerge     A/B: turn off multi-thread shader-write merge
+rem   victory-play.cmd nojoinparts     A/B: turn off 16-part submission joining (back to 8)
+rem   victory-play.cmd nojoinlists     A/B: turn off 128-list submission joining (back to 48)
+rem   victory-play.cmd join256         A/B: join up to 256 submission lists instead of 128
+rem   victory-play.cmd slot512         A/B: evict 512 MB per sweep instead of 256 under texture pressure
 rem
 rem Words go together in any order: victory-play.cmd balanced framegen fps60
 rem F1 in the game: settings (saves, restarts). F3: the numbers overlay.
@@ -50,6 +55,12 @@ set "DLSS=quality"
 set "FRAMEGEN="
 set "FGTYPE=auto"
 set "FPS=1000"
+rem The four CPU/copy switches measured best on this PC; graphics are untouched.
+rem Each is a separate piece so an A/B "no..." word can leave just that one out.
+set "SW_MAPRUNS= --set VICTORY_MAP_RUNS=1"
+set "SW_WIDEMERGE= --set VICTORY_WIDE_MERGE=1"
+set "SW_JOINPARTS= --set VICTORY_JOIN_PARTS=16"
+set "SW_JOINLISTS= --set VICTORY_JOIN_LISTS=128"
 set "MORE="
 set "PRELOAD="
 :words
@@ -78,11 +89,16 @@ if /i "%~1"=="hud" set "MORE=%MORE% --set VICTORY_PANEL=1"
 if /i "%~1"=="nohud" set "MORE=%MORE% --set VICTORY_PANEL=0"
 if /i "%~1"=="preload" set "PRELOAD=--preload"
 if /i "%~1"=="pagefile" set "MORE=%MORE% --set VICTORY_XMEM_FILE=0"
-if /i "%~1"=="mapruns" set "MORE=%MORE% --set VICTORY_MAP_RUNS=1"
-if /i "%~1"=="widemerge" set "MORE=%MORE% --set VICTORY_WIDE_MERGE=1"
+if /i "%~1"=="nomapruns" set "SW_MAPRUNS="
+if /i "%~1"=="nowidemerge" set "SW_WIDEMERGE="
+if /i "%~1"=="nojoinparts" set "SW_JOINPARTS="
+if /i "%~1"=="nojoinlists" set "SW_JOINLISTS="
+if /i "%~1"=="join256" set "SW_JOINLISTS= --set VICTORY_JOIN_LISTS=256"
+if /i "%~1"=="slot512" set "MORE=%MORE% --set VICTORY_SLOT_EVICT_MB=512"
 shift /1
 goto words
 :words_done
+set "MORE=%SW_MAPRUNS%%SW_WIDEMERGE%%SW_JOINPARTS%%SW_JOINLISTS%%MORE%"
 
 echo Starting: victory.exe play %CONSOLE% --dlss %DLSS% %FRAMEGEN% --fg-type %FGTYPE% --fps %FPS% %MORE% --set VICTORY_HOST_WAVE=32 --set VICTORY_DLSS_MODE=quality %PRELOAD%
 echo Logs and settings: %VICTORY_HOME%\logs and %VICTORY_HOME%\victory-settings.txt
