@@ -226,13 +226,9 @@ pub(crate) fn preload(exe: &Path) {
     }
 }
 
-/// `%LOCALAPPDATA%\victory`, or the folder `VICTORY_HOME` names.
+/// `E:\victory` in this build, or the folder `VICTORY_HOME` names.
 fn home() -> Result<PathBuf> {
-    if let Some(home) = victory_core::config::home_override() {
-        return Ok(home);
-    }
-    let base = std::env::var_os("LOCALAPPDATA").context("no %LOCALAPPDATA% to keep settings and logs in")?;
-    Ok(PathBuf::from(base).join("victory"))
+    Ok(victory_core::config::default_home())
 }
 
 /// Where `victory get-dlss` puts NVIDIA's files.

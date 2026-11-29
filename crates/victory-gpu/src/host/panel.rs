@@ -1,19 +1,24 @@
 //! The run's numbers on the picture, in every build (`VICTORY_PANEL=1`; off
 //! by default; F3 or the settings menu shows and hides it while our window
-//! has the focus; the time spent recording is counted in diagnostics builds
-//! only): white
-//! text on a black box in the upper left corner of what is shown, so that a
-//! screenshot carries them, with what it costs itself on the submitting
-//! thread. Made again twice a second from the counters of
-//! the frame-rate line, memory and textures; a frame itself only copies the
-//! box out of a buffer in the card's memory. Copied onto the swap chain's
-//! buffer, behind the title's picture: saved frames and the frame recorder
-//! see the title's own.
+//! has the focus; `VICTORY_OVERLAY=0` turns the HUD off altogether): the egui
+//! HUD of [`crate::overlay::hud`] in the upper left corner of what is shown,
+//! so that a screenshot carries it — frame rate, frame times and their graph,
+//! the card's busy share, the submitting thread's work, video memory and the
+//! pipelines being made. The numbers are taken twice a second from the
+//! counters of the frame-rate line and the memory queries; a frame itself only
+//! draws the primitives egui made, with the painter of
+//! [`crate::overlay::paint`]. Drawn onto the swap chain's buffer, behind the
+//! title's picture: saved frames and the frame recorder see the title's own.
+//!
+//! The short-lived notices at the top (the first start, an upscaler that is
+//! not set up) still use the small bitmap font of `super::font`.
 
+use std::collections::VecDeque;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use egui::epaint::ClippedPrimitive;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3};
@@ -21,6 +26,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindow
 
 use super::font::{colours, glyph};
 use super::{Host, HostList, transition};
+use crate::overlay::hud::{self, Stats};
+use crate::overlay::paint::Painter;
 
 /// How often the numbers change.
 const EVERY: Duration = Duration::from_millis(500);
@@ -28,9 +35,6 @@ const EVERY: Duration = Duration::from_millis(500);
 /// A character's dots, and with the space beside and below it.
 const GLYPH: (u32, u32) = (5, 7);
 const CELL: (u32, u32) = (6, 9);
-/// Characters in a line, lines, and the box's rim in dots.
-const COLUMNS: u32 = 40;
-const LINES: u32 = 10;
 const RIM: u32 = 3;
 
 /// The texts are put into one of these in turn: the card reads the others,
@@ -39,7 +43,7 @@ const UPLOADS: usize = 4;
 
 fn asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_PANEL"))
+    *ON.get_or_init(|| crate::overlay::enabled() && crate::switch::on("VICTORY_PANEL"))
 }
 
 /// Whether it is shown now.
@@ -68,9 +72,6 @@ pub(super) struct Shape {
     columns: u32,
     lines: u32,
 }
-
-/// The numbers panel's box.
-const PANEL: Shape = Shape { columns: COLUMNS, lines: LINES };
 
 /// The box's size in pixels, a dot being `scale` of them each way.
 const fn size(shape: Shape, scale: u32) -> (u32, u32) {
@@ -157,54 +158,6 @@ impl Counters {
         }
         out
     }
-}
-
-/// The process's memory in bytes: in physical memory, and committed
-/// (private bytes).
-fn process_memory() -> (u64, u64) {
-    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let mut c = PROCESS_MEMORY_COUNTERS {
-        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: our own process and a sized structure.
-    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
-    (c.WorkingSetSize as u64, c.PagefileUsage as u64)
-}
-
-/// The frame generation line: `per` frames shown for each one rendered.
-fn generated(fps: f64, per: u32) -> String {
-    match per {
-        0 | 1 => "FRAME GEN OFF".to_owned(),
-        per => format!("FRAME GEN {per}X  SHOWN {:.1} FPS", fps * f64::from(per)),
-    }
-}
-
-/// The text. `c`: [`Counters`] per frame, `ms` a frame's time, `worst` the
-/// longest frame's, `cost` what this takes of a frame, in microseconds.
-fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, host: &Host) -> Vec<String> {
-    let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-    let (working, private) = process_memory();
-    let [budget, used, _, shared] = host.video_memory().unwrap_or_default();
-    let idle = (c[1] / 1e3).min(ms);
-    let fps = 1e3 / ms.max(0.001);
-    vec![
-        format!("FPS {fps:.1}  FRAME {ms:.1} MS  LONGEST {worst:.0}"),
-        generated(fps, crate::streamline::shown_per_frame()),
-        format!("DRAWS {:.0}  DROPPED {:.0}", c[10], c[8]),
-        format!("SUBMIT BUSY {:.1}  WAITS FOR GPU {:.1}", c[0] / 1e3, c[3] / 1e3),
-        format!("GPU BUSY {:.1}  IDLE BEHIND US {:.1}", ms - idle, c[2] / 1e3),
-        if cfg!(feature = "diagnostics") {
-            format!("RECORDING {:.0} MS  COPY BACK {:.1}", c[9] / 1e6, c[5] / 1e3)
-        } else {
-            format!("COPY BACK {:.1} MS", c[5] / 1e3)
-        },
-        format!("MB UP {:.0}  TEXTURES {:.0}  BACK {:.0}", c[7] / 1e6, c[4] / 1e6, c[6] / 1e6),
-        format!("RAM {:.1} GB  IN MEMORY {:.1}", gb(private), gb(working)),
-        format!("VRAM {:.1}/{:.1} GB  SHARED {:.1}", gb(used), gb(budget), gb(shared)),
-        format!("THIS PANEL {:.0} US A FRAME", cost),
-    ]
 }
 
 /// The buffers of a box that size and format.
@@ -303,41 +256,54 @@ impl Buffers {
     }
 }
 
-/// The panel of a presenter.
+/// The panel of a presenter: the run's numbers and the egui HUD built from
+/// them.
 pub(super) struct Panel {
+    began: Instant,
     since: Instant,
     frames: u32,
     last: Instant,
     worst: f64,
-    /// What this took since the last text.
-    cost: Duration,
     before: Counters,
-    lines: Vec<String>,
-    changed: bool,
-    buffers: Option<Buffers>,
+    stats: Stats,
+    history: VecDeque<(f32, f32)>,
+    ctx: Option<egui::Context>,
+    painter: Option<Painter>,
+    primitives: Vec<ClippedPrimitive>,
+    /// The numbers changed since egui last ran.
+    fresh: bool,
     failed: bool,
+    drawn_for: Option<(f32, (u32, u32))>,
 }
 
 impl Panel {
     pub(super) fn new() -> Panel {
         let now = Instant::now();
         Panel {
+            began: now,
             since: now,
             frames: 0,
             last: now,
             worst: 0.0,
-            cost: Duration::ZERO,
             before: Counters::default(),
-            lines: Vec::new(),
-            changed: false,
-            buffers: None,
+            stats: Stats::default(),
+            history: VecDeque::new(),
+            ctx: None,
+            painter: None,
+            primitives: Vec::new(),
+            fresh: false,
             failed: false,
+            drawn_for: None,
         }
     }
 
     /// A frame was presented; `line`: the counters go back to 0 right behind
     /// this call. (Not shown it asks for the key's state and no more.)
     pub(super) fn frame(&mut self, line: bool) {
+        if !crate::overlay::enabled() {
+            self.frames = 0;
+            return;
+        }
         if pressed() {
             shown().fetch_xor(true, Ordering::Relaxed);
         }
@@ -346,62 +312,154 @@ impl Panel {
             return;
         }
         let now = Instant::now();
+        let t = (now - self.began).as_secs_f32();
         if self.frames == 0 && now - self.last > 2 * EVERY {
             // (Shown from here on.)
             (self.since, self.last, self.worst, self.before) = (now, now, 0.0, Counters::now());
-            self.frames = 0;
+        } else {
+            let ms = (now - self.last).as_secs_f64() * 1e3;
+            self.history.push_back((t, ms as f32));
+            while self.history.front().is_some_and(|h| t - h.0 > hud::GRAPH_SECONDS + 1.0) {
+                self.history.pop_front();
+            }
+            self.worst = self.worst.max(ms);
+            self.last = now;
         }
         self.frames += 1;
-        self.worst = self.worst.max((now - self.last).as_secs_f64() * 1e3);
-        self.last = now;
         let elapsed = now - self.since;
         if elapsed < EVERY && !(line && elapsed * 2 >= EVERY) {
             return;
         }
         let Some(host) = super::host() else { return };
-        let frames = f64::from(self.frames);
+        self.sample(host, now, elapsed);
+    }
+
+    /// Takes the numbers: `elapsed` since the last time, over `self.frames`.
+    fn sample(&mut self, host: &Host, now: Instant, elapsed: Duration) {
+        let frames = f64::from(self.frames.max(1));
         let counters = Counters::now();
         let c = counters.since(self.before, frames);
         self.before = counters;
-        let cost = self.cost.as_secs_f64() * 1e6 / frames;
-        self.lines = text(&c, elapsed.as_secs_f64() * 1e3 / frames, self.worst, cost, host);
-        self.changed = true;
+        let ms = elapsed.as_secs_f64() * 1e3 / frames;
+        let idle = (c[1] / 1e3).min(ms);
+        let card_ms = (ms - idle).max(0.0);
+        let t = (now - self.began).as_secs_f32();
+        let p90 = quantile(&self.history, t - hud::GRAPH_SECONDS, 0.9).unwrap_or(ms);
+
+        let s = &mut self.stats;
+        s.fps = 1e3 / ms.max(0.001);
+        s.frame_ms = ms;
+        s.p90_ms = p90;
+        s.max_ms = self.worst;
+        s.card_ms = card_ms;
+        s.card_busy = (card_ms / ms.max(0.001) * 100.0).clamp(0.0, 100.0);
+        s.submit_ms = c[0] / 1e3;
+        s.vram_local = host.video_memory().map(|v| (v[1], v[0]));
+        s.pipelines_making = crate::pipeline::making();
+        s.history.clone_from(&self.history);
+        s.now = t;
+        let per = crate::streamline::shown_per_frame();
+        s.generation = (per > 1).then(|| hud::Generation {
+            presented_fps: s.fps * f64::from(per),
+            real_fps: s.fps,
+            measured: true,
+            share: 1.0,
+        });
+        self.fresh = true;
         (self.since, self.frames, self.worst) = (now, 0, 0.0);
-        self.cost = now.elapsed();
     }
 
-    /// Records the copy of the box onto `back`, a buffer of the swap chain of
-    /// that size and format in the state to be copied into.
+    /// Runs egui for the HUD (only when its numbers changed) and records its
+    /// texture changes.
+    fn run(&mut self, host: &Host, list: &HostList, (width, height): (u32, u32), pixels_per_point: f32) {
+        let ctx = self.ctx.get_or_insert_with(|| {
+            let ctx = egui::Context::default();
+            hud::apply_style(&ctx);
+            ctx
+        });
+        let points = egui::vec2(width as f32 / pixels_per_point, height as f32 / pixels_per_point);
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, points)),
+            time: Some(self.began.elapsed().as_secs_f64()),
+            focused: true,
+            max_texture_side: Some(8192),
+            ..Default::default()
+        };
+        raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(pixels_per_point);
+        let stats = &self.stats;
+        let output = ctx.run(raw, |ctx| {
+            hud::hud(ctx, stats);
+        });
+        self.primitives = ctx.tessellate(output.shapes, output.pixels_per_point);
+        if let Some(painter) = self.painter.as_mut() {
+            painter.set_textures(host, list, &output.textures_delta);
+            painter.free_textures(list, &output.textures_delta);
+        }
+        self.fresh = false;
+    }
+
+    /// Records the HUD onto `back`, a buffer of the swap chain of that size
+    /// and format in the state to be copied into (and left in it), in `list`,
+    /// presenter slot `slot`'s.
     pub(super) fn draw(
         &mut self,
         host: &Host,
+        slot: usize,
         list: &HostList,
         back: &ID3D12Resource,
         (width, height): (u32, u32),
         format: DXGI_FORMAT,
     ) {
-        if !shown().load(Ordering::Relaxed) || self.lines.is_empty() || self.failed {
+        if !crate::overlay::enabled() || !shown().load(Ordering::Relaxed) || self.failed || width == 0 || height == 0 {
             return;
         }
-        let began = Instant::now();
         // Not the title's: the frame recorder leaves it out.
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
-        let scale = scale(height);
-        if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
-            // (What the card may still read stays: a picture's size changes once or twice in a run.)
-            std::mem::forget(self.buffers.take());
-            self.buffers = Buffers::new(host, PANEL, format, scale);
-            self.failed = self.buffers.is_none();
-            self.changed = true;
+        if self.painter.is_none() {
+            match Painter::new(&host.device) {
+                Ok(painter) => self.painter = Some(painter),
+                Err(e) => {
+                    tracing::warn!(error = %e, "overlay: no painter; the HUD is not shown");
+                    self.failed = true;
+                    return;
+                }
+            }
         }
-        let Some(buffers) = &mut self.buffers else { return };
-        if std::mem::take(&mut self.changed) {
-            buffers.write(&self.lines);
+        let pixels_per_point = crate::overlay::pixels_per_point(height, crate::overlay::scale());
+        let drawn_for = (pixels_per_point, (width, height));
+        if self.fresh || self.primitives.is_empty() || self.drawn_for != Some(drawn_for) {
+            self.run(host, list, (width, height), pixels_per_point);
+            self.drawn_for = Some(drawn_for);
         }
-        buffers.copy(&list.list, back, (0, 0), (width, height));
-        self.cost += began.elapsed();
+        let Some(painter) = self.painter.as_mut() else { return };
+        let l = &list.list;
+        // SAFETY: an open list; the target is in COPY_DEST and goes back to it.
+        unsafe {
+            l.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+        }
+        if let Err(e) =
+            painter.paint(host, slot, list, back, format, (width, height), pixels_per_point, &self.primitives)
+        {
+            tracing::warn!(error = %e, "overlay: not drawn; the HUD is off for this run");
+            self.failed = true;
+        }
+        // SAFETY: as above.
+        unsafe {
+            l.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
+        }
     }
+}
+
+/// The `q` quantile of the frame times since `since`, in ms.
+fn quantile(history: &VecDeque<(f32, f32)>, since: f32, q: f64) -> Option<f64> {
+    let mut times: Vec<f32> = history.iter().filter(|(t, _)| *t >= since).map(|h| h.1).collect();
+    if times.is_empty() {
+        return None;
+    }
+    times.sort_by(f32::total_cmp);
+    let at = ((times.len() - 1) as f64 * q).round() as usize;
+    Some(f64::from(times[at]))
 }
 
 /// How long the start's notice stays.
@@ -485,22 +543,15 @@ mod tests {
         }
     }
 
-    /// The frame generation line fits the box and says what is shown.
-    #[test]
-    fn generated_frames_are_told() {
-        assert_eq!(generated(27.5, 1), "FRAME GEN OFF");
-        assert_eq!(generated(27.5, 6), "FRAME GEN 6X  SHOWN 165.0 FPS");
-        assert!(generated(999.9, 6).len() <= COLUMNS as usize);
-    }
-
     #[test]
     fn a_box_is_painted() {
+        let panel = Shape { columns: 40, lines: 10 };
         let lines = vec!["I".to_owned(), " i".to_owned()];
         for scale in [1, 2, 4] {
-            let (width, height) = size(PANEL, scale);
+            let (width, height) = size(panel, scale);
             let pitch = (width * 4).next_multiple_of(256) as usize;
             let colours = colours(DXGI_FORMAT_R10G10B10A2_UNORM).unwrap();
-            let picture = painted(&lines, PANEL, scale, colours, pitch);
+            let picture = painted(&lines, panel, scale, colours, pitch);
             assert_eq!(picture.len(), pitch * height as usize);
             let at = |x: u32, y: u32| &picture[y as usize * pitch + x as usize * 4..][..4];
             // The rim is black, the first letter's top row lit in its middle.

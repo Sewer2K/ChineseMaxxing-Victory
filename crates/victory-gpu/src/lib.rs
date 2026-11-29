@@ -44,6 +44,10 @@ mod book;
 mod heap_marks;
 #[cfg(windows)]
 mod host;
+/// The F3 HUD and F1 menu, built with egui and drawn by our own D3D12 painter
+/// (`overlay/`); the presenter's panel feeds it the run's numbers.
+#[cfg(windows)]
+mod overlay;
 /// The F1 settings menu is shown (`host/menu.rs`): the title gets no keyboard meanwhile
 /// (read by the input module).
 pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

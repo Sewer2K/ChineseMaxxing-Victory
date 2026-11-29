@@ -207,12 +207,19 @@ fn get(var: &str) -> String {
 
 /// Where the menu saves: the file `VICTORY_MENU_FILE` names (`victory play` sets it); else,
 /// however the game was started (a script, another launcher), the one `victory play` reads at
-/// every start, `victory-settings.txt` in `VICTORY_HOME` or `%LOCALAPPDATA%\victory`.
+/// every start, `victory-settings.txt` in `VICTORY_HOME`, `E:\victory` or `%LOCALAPPDATA%\victory`.
 fn settings_file() -> Option<std::path::PathBuf> {
     let set = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
     set("VICTORY_MENU_FILE")
         .or_else(|| set("VICTORY_HOME").map(|home| home.join("victory-settings.txt")))
-        .or_else(|| set("LOCALAPPDATA").map(|base| base.join("victory").join("victory-settings.txt")))
+        // This build keeps the settings on E: too, not under %LOCALAPPDATA%.
+        .or_else(|| {
+            if std::path::Path::new(r"E:\").exists() {
+                Some(std::path::PathBuf::from(r"E:\victory\victory-settings.txt"))
+            } else {
+                set("LOCALAPPDATA").map(|base| base.join("victory").join("victory-settings.txt"))
+            }
+        })
 }
 
 /// The first start of a new victory.exe: the seconds it plays before it starts

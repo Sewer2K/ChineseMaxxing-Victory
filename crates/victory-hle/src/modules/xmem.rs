@@ -19,9 +19,10 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
-    MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
-    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
-    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
+    MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MEM_MAPPED,
+    MEM_PRIVATE, MapViewOfFile3, MemExtendedParameterAddressRequirements, PAGE_NOACCESS,
+    PAGE_READWRITE, SEC_COMMIT, SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2,
+    VirtualFree, VirtualQuery, VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -49,6 +50,12 @@ pub(crate) fn on_wine() -> bool {
 
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
+
+/// Bytes allocated by the title through `XMemAllocDefault`'s host-heap path.
+/// The title's `VirtualAlloc` regions and page views are counted separately
+/// by [`title_memory_bytes`]; these small host-heap blocks live above the
+/// console's address range and would otherwise be missed.
+static TITLE_SMALL_USED: AtomicUsize = AtomicUsize::new(0);
 
 // Console additions to the host's flags.
 /// 2 MiB pages; the host reads this bit as large pages, which need a
@@ -356,6 +363,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
         tracing::warn!(size, "XMemAllocDefault: the host heap is out of memory");
         return block.cast();
     }
+    TITLE_SMALL_USED.fetch_add(layout.size(), Ordering::Relaxed);
     // SAFETY: the block holds the alignment (at least the header) and then
     // `size` bytes.
     unsafe {
@@ -381,6 +389,9 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        let _ = TITLE_SMALL_USED.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            Some(used.saturating_sub(size))
+        });
         dealloc(
             user.sub(align),
             Layout::from_size_align_unchecked(size, align),
@@ -2726,8 +2737,50 @@ pub struct WorkingSet {
     pub kernel_pool_limit: u32,
 }
 
-/// The title's budget and our process's commit as what it uses. No tools
-/// memory: a retail console.
+/// Committed bytes that belong to the title rather than to the compatibility
+/// layer: its private `VirtualAlloc` regions and its mapped page views below
+/// 1 TiB, plus its small `XMemAllocDefault` heap blocks counted separately.
+/// The result is cached for a second: a title can ask every frame, while its
+/// streaming budget does not need fresher figures.
+fn title_memory_bytes() -> usize {
+    const CONSOLE_END: usize = 1 << 40;
+    static CACHE: LazyLock<Mutex<Option<(std::time::Instant, usize)>>> =
+        LazyLock::new(|| Mutex::new(None));
+    {
+        let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((when, bytes)) = *cache
+            && when.elapsed() < std::time::Duration::from_secs(1)
+        {
+            return bytes;
+        }
+    }
+    let mut used = 0usize;
+    let mut at = 0usize;
+    // SAFETY: `info` is a valid, writable MEMORY_BASIC_INFORMATION.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    while at < CONSOLE_END {
+        // SAFETY: queries this process's address space; it reads no title bytes.
+        if unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) } == 0 {
+            break;
+        }
+        let next = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        if next <= at {
+            break;
+        }
+        if info.State == MEM_COMMIT && matches!(info.Type, MEM_PRIVATE | MEM_MAPPED) {
+            used = used.saturating_add(info.RegionSize);
+        }
+        at = next;
+    }
+    let used = used.saturating_add(TITLE_SMALL_USED.load(Ordering::Relaxed));
+    *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), used));
+    used
+}
+
+/// The title's budget and, by default, only the title's own committed bytes
+/// as what it uses. `VICTORY_TITLE_USAGE=process` restores the old behaviour
+/// (the whole process's commit, layer included). `VICTORY_TITLE_LIMIT_MB`
+/// overrides the console's reported budget for a lower-memory PC profile.
 // shortcut: all fields are filled whatever the flags ask for, and use is
 // not split by bandwidth class (GPU-optimal use reads 0); track
 // allocations per class if a title budgets from that field.
@@ -2742,20 +2795,23 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
+    let limit = std::env::var("VICTORY_TITLE_LIMIT_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&mb| mb > 0)
+        .map_or(gpu_optimal + standard, |mb| mb * MIB);
+    let process = std::env::var_os("VICTORY_TITLE_USAGE").is_some_and(|v| v == "process");
     let stats = WorkingSet {
-        title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: counters.PagefileUsage,
+        title_limit: limit.saturating_sub(TRANSFERRED.load(Ordering::Relaxed)),
+        title_used: if process { counters.PagefileUsage } else { title_memory_bytes() },
         gpu_optimal_limit: gpu_optimal,
         ..Default::default()
     };
     // What the title is told, logged at the first asking and at every
-    // 1,024th: "used" is all the process has committed, the layer's own
-    // memory and the card's included (27 GB in run 60's gameplay against a
-    // limit of 13.5 GB). A title that budgets its streaming from these two
-    // figures believes it is far over its limit.
-    // shortcut: the figure is not yet the title's own memory alone (its
-    // heaps and the pages it mapped); count those if this line shows the
-    // title asking.
+    // 1,024th. The old process-wide figure included the layer and the card
+    // (27 GB in run 60 against a 13.5 GB limit), making a title that budgets
+    // its streaming believe it was hopelessly over budget and thrash. The
+    // default now reports the title's own committed memory only.
     static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let asked = ASKED.fetch_add(1, Ordering::Relaxed);
     if asked.is_multiple_of(1024) {
@@ -2764,6 +2820,8 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
             which = _which,
             limit_mb = stats.title_limit >> 20,
             used_mb = stats.title_used >> 20,
+            process_mb = counters.PagefileUsage >> 20,
+            accounting = if process { "process" } else { "title" },
             "the title asks how much memory it uses"
         );
     }

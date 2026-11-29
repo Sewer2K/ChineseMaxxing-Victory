@@ -149,18 +149,27 @@ pub fn home_override() -> Option<PathBuf> {
     std::env::var_os("VICTORY_HOME").filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
-/// `%LOCALAPPDATA%/victory/<name>` (elsewhere the XDG or home cache), or
-/// `VICTORY_HOME/<name>`.
-fn default_dir(name: &str) -> Result<PathBuf> {
+/// The user's folder: `VICTORY_HOME` if set, else `E:\victory` on this build
+/// (settings, logs, caches, saves and downloads stay on E:, not under
+/// `%LOCALAPPDATA%`), with the usual per-user folder where there is no E:.
+pub fn default_home() -> PathBuf {
     if let Some(home) = home_override() {
-        return Ok(home.join(name));
+        return home;
     }
-    let base = std::env::var_os("LOCALAPPDATA")
+    if Path::new(r"E:\").exists() {
+        return PathBuf::from(r"E:\victory");
+    }
+    std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-        .context("cannot determine a user directory; set VICTORY_CACHE_DIR and VICTORY_DATA_DIR")?;
-    Ok(base.join("victory").join(name))
+        .unwrap_or_else(|| PathBuf::from(r"E:\"))
+        .join("victory")
+}
+
+/// `<home>/<name>`: the cache and the saves of a run.
+fn default_dir(name: &str) -> Result<PathBuf> {
+    Ok(default_home().join(name))
 }
 
 #[cfg(test)]
