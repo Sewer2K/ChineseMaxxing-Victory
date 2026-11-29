@@ -37,10 +37,6 @@ pub(crate) struct Pending {
     queue_state: AtomicU8,
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
-    /// Once a non-screen pipeline has used half a frame's wait budget while
-    /// still compiling, later frames drop its draws instead of waiting again
-    /// (ICONIC-GDK-NVIDIA's stutter fix).
-    missed_wait: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
@@ -177,7 +173,6 @@ impl Pending {
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
-            missed_wait: AtomicBool::new(false),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
@@ -253,16 +248,14 @@ pub(crate) fn hashes(p: &Pending) -> String {
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
-/// Waiting allowed per title frame, over all threads. ICONIC-GDK-NVIDIA found
-/// 500 ms (our old default) let a busy place add up to seconds of freezes;
-/// 80 ms keeps the frame moving while pipelines compile.
+/// Waiting allowed per title frame, over all threads.
 fn wait_budget() -> Duration {
     static BUDGET: OnceLock<Duration> = OnceLock::new();
     *BUDGET.get_or_init(|| {
         let millis = std::env::var("VICTORY_PIPELINE_WAIT_MS")
             .ok()
             .and_then(|value| value.trim().parse::<u64>().ok())
-            .unwrap_or(80);
+            .unwrap_or(500);
         tracing::info!(millis, "host pipeline wait budget per frame");
         Duration::from_millis(millis)
     })
@@ -362,11 +355,6 @@ fn wait(p: &Pending, frame: u64) {
     if budget.is_zero() {
         return;
     }
-    // A non-screen pipeline that already used a frame's budget while still
-    // compiling is dropped on later frames instead of freezing them again.
-    if !screen && p.missed_wait.load(Ordering::Acquire) {
-        return;
-    }
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now); of the passes over the screen too.
     static SPENT: [Mutex<(u64, Duration)>; 2] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 2];
@@ -398,11 +386,6 @@ fn wait(p: &Pending, frame: u64) {
     }
     drop(held);
     let waited = started.elapsed().min(left);
-    if !screen && p.made.get().is_none() && waited >= budget / 2 {
-        // One long compile can otherwise charge its full budget every frame
-        // for minutes (ICONIC's multi-second-freeze case).
-        p.missed_wait.store(true, Ordering::Release);
-    }
     if screen && waited > Duration::from_millis(500) {
         tracing::info!(
             ms = waited.as_millis() as u64,

@@ -21,6 +21,8 @@ rem   victory-play.cmd raytracing      the title's ray-traced indirect light (sl
 rem   victory-play.cmd nohud           no F3 numbers at the start (F3 toggles them either way)
 rem   victory-play.cmd preload         translate every shader first, then start (a while, once)
 rem   victory-play.cmd pagefile        A/B: use the old pagefile-backed XMem sections instead of sparse files on E:
+rem   victory-play.cmd mapruns         A/B: map runs of consecutive 64 KiB pages through one host view
+rem   victory-play.cmd widemerge       A/B: merge shader writes into title memory on several threads
 rem
 rem Words go together in any order: victory-play.cmd balanced framegen fps60
 rem F1 in the game: settings (saves, restarts). F3: the numbers overlay.
@@ -76,6 +78,8 @@ if /i "%~1"=="hud" set "MORE=%MORE% --set VICTORY_PANEL=1"
 if /i "%~1"=="nohud" set "MORE=%MORE% --set VICTORY_PANEL=0"
 if /i "%~1"=="preload" set "PRELOAD=--preload"
 if /i "%~1"=="pagefile" set "MORE=%MORE% --set VICTORY_XMEM_FILE=0"
+if /i "%~1"=="mapruns" set "MORE=%MORE% --set VICTORY_MAP_RUNS=1"
+if /i "%~1"=="widemerge" set "MORE=%MORE% --set VICTORY_WIDE_MERGE=1"
 shift /1
 goto words
 :words_done

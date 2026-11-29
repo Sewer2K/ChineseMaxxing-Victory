@@ -23,17 +23,21 @@ only the pieces listed below. No game assets are included.
 2. **Portable launcher.** `scripts/portable/victory-play.cmd` and
    `victory-shaders.cmd` run from the game folder. They keep paths on E:, force
    `VICTORY_HOST_WAVE=32` and DLSS Quality through `--set`, and offer words such
-   as `framegen`, `pagefile` (A/B of the reverted XMem experiment) and `preload`.
+   as `framegen`, `preload` and the A/B switches `mapruns` and `widemerge`.
+   The smoothest tested configuration is
+   `victory-play.cmd mapruns widemerge`.
 3. **E: by default.** `victory-core/config.rs`, `apps/victory/src/play.rs` and
    `host/menu.rs` use `E:\victory` for cache, saves and settings so nothing game
    related is written to C:.
 4. **Title-only XMem accounting.** `victory-hle/src/modules/xmem.rs` reports
    the title's own usage rather than the whole process commit.
-5. **Shorter shader-pipeline waits** (from ICONIC-GDK-NVIDIA), in
-   `crates/victory-gpu/src/pipeline/make.rs`: non-screen wait budget 500 ms ->
-   80 ms, plus `missed_wait` so a frame does not pay the wait again while a
-   multi-second compile continues. Screen passes and panic protection are
-   unchanged.
+5. **Launcher A/B switches** for the copy/mapping path:
+   * `mapruns` sets `VICTORY_MAP_RUNS=1`, mapping runs of consecutive 64 KiB
+     pages through one host view instead of one view per page.
+   * `widemerge` sets `VICTORY_WIDE_MERGE=1`, merging shader writes into title
+     memory on several threads.
+   Both existed in the layer but were off; the launcher exposes them without
+   source changes. With both on, long stutter spikes were much reduced.
 6. **Prewarm/preload workflow.** `victory-shaders.cmd` / `play --preload` and
    `victory.exe warm --used` are used before play. They produced 3,800 warmed
    pipelines and 15,958/15,978 cached load-time pipelines on this machine.
@@ -47,6 +51,9 @@ only the pieces listed below. No game assets are included.
   pagefile-backed sections): removed Windows commit charge but crashed in a
   separate startup callback path. Source and exe were reverted; the A/B proved
   the crash was not caused by the backing store.
+* **ICONIC's 80 ms shader-wait / `missed_wait` change**: ported, then reverted
+  after A/B testing made the frame rate worse. `pipeline/make.rs` is back to the
+  fork's original 500 ms budget and panic protection.
 * **ICONIC's VRAM rewrite and shader translator changes**: not ported. The VRAM
   rules target 12/16 GB cards; this card has 8 GB.
 
