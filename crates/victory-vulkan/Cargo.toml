@@ -1,0 +1,29 @@
+﻿[package]
+name = "victory-vulkan"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# A ground-up Vulkan render engine and pipeline backend for the Victory layer.
+# Built in stages, each stage behind its own module with unit tests:
+#   stage1  instance + physical device selection (done)
+#   stage2  logical device queues + command pools
+#   stage3  swapchain on a Win32 window
+#   stage4  render passes, framebuffers, pipelines
+#   stage5  descriptors, buffers, images, synchronization
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_System_LibraryLoader",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[dependencies]
+ash = { version = "0.38", default-features = false, features = ["std", "loaded"] }
+naga = { version = "24", features = ["wgsl-in", "spv-out"] }
+thiserror = "2"
+tracing = "0.1"
+
+[dev-dependencies]
