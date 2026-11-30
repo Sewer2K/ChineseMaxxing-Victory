@@ -17,6 +17,7 @@
 
 pub mod descriptor;
 pub mod device;
+pub mod handoff;
 pub mod instance;
 pub mod memory;
 pub mod pipeline;
@@ -136,6 +137,7 @@ mod tests {
         assert!(engine.queue_family().count >= 1);
     }
 }
+
 
 
 
