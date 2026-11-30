@@ -97,6 +97,15 @@ impl Engine {
     pub fn queue_family(&self) -> QueueFamily {
         self.graphics
     }
+    /// The physical device's memory properties, which every allocation is
+    /// chosen from.
+    pub fn memory_properties(&self) -> vk::PhysicalDeviceMemoryProperties {
+        // SAFETY: a plain read of the physical device's properties.
+        unsafe {
+            self.instance
+                .get_physical_device_memory_properties(self.physical)
+        }
+    }
 }
 
 impl Drop for Engine {

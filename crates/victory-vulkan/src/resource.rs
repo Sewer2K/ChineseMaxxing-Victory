@@ -154,14 +154,21 @@ pub fn usage(r: &Resource) -> vk::BufferUsageFlags {
     if r.dimension == DIM_BUFFER {
         // A buffer the title draws with, at the least: uniform, vertex and
         // index covers the console's general-purpose buffer.
-        vk::BufferUsageFlags::UNIFORM_BUFFER
-            | vk::BufferUsageFlags::VERTEX_BUFFER
-            | vk::BufferUsageFlags::INDEX_BUFFER
-            | vk::BufferUsageFlags::TRANSFER_SRC
-            | vk::BufferUsageFlags::TRANSFER_DST
+        usage_for_buffer()
     } else {
         vk::BufferUsageFlags::empty()
     }
+}
+
+/// What a buffer of the engine's is used for, whatever the title's
+/// description says about it: the console's general-purpose buffer, which the
+/// engine reads as a uniform, a vertex or an index buffer.
+pub fn usage_for_buffer() -> vk::BufferUsageFlags {
+    vk::BufferUsageFlags::UNIFORM_BUFFER
+        | vk::BufferUsageFlags::VERTEX_BUFFER
+        | vk::BufferUsageFlags::INDEX_BUFFER
+        | vk::BufferUsageFlags::TRANSFER_SRC
+        | vk::BufferUsageFlags::TRANSFER_DST
 }
 
 #[cfg(test)]

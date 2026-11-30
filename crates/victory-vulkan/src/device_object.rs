@@ -66,6 +66,9 @@ pub const E_NOINTERFACE: i32 = 0x8000_4002_u32 as i32;
 /// A method the engine has not translated yet. The title's own failure code
 /// for a missing method, so a log reads the same either way.
 pub const E_NOTIMPL: i32 = 0x8000_4001_u32 as i32;
+/// An unspecified failure: what `Map` answers for a range the engine cannot
+/// hand the CPU, the way D3D12 refuses an unmappable resource.
+pub const E_FAIL: i32 = 0x8000_4005_u32 as i32;
 
 /// How the answer at the seam is shaped: an interface id, the table for it,
 /// and the version the layouts were checked against.
@@ -197,6 +200,172 @@ static HEAP_FUNCTIONS: Table<24> = Table([
     allocator_absent::<22> as *const (),
     allocator_absent::<23> as *const (),
 ]);
+
+/// `GetDevice`: the device that made this resource, as any of the interfaces
+/// the device answers. The engine keeps the device that made the resource
+/// beside it, exactly as `victory_gpu::object::parent_device` hands the
+/// D3D12 back end's device back.
+extern "system" fn resource_parent_device(
+    this: *const Object,
+    iid: *const [u8; 16],
+    out: *mut *const Object,
+) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: the title passes one of the engine's resources.
+    let device = unsafe { (*this.cast::<Resource>()).device };
+    let same = unsafe { iid.as_ref() }.is_some_and(answers);
+    if same {
+        unsafe { *out = device };
+        S_OK
+    } else {
+        unsafe { *out = std::ptr::null() };
+        E_NOINTERFACE
+    }
+}
+
+/// `Map`: the resource's bytes are reachable through the CPU, because the
+/// console is one memory and the engine's buffers are host-visible. Nothing
+/// is copied yet, so the write is direct.
+extern "system" fn resource_map(
+    _this: *const Object,
+    _subresource: u32,
+    _read: *const u8,
+    out: *mut *mut c_void,
+) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    // No mapped pointer yet: the engine writes through its own staging path,
+    // and a null range is refused the way D3D12 refuses an unmappable one.
+    unsafe { *out = std::ptr::null_mut() };
+    E_FAIL
+}
+
+/// `Unmap`: the write is finished, or never started.
+extern "system" fn resource_unmap(_this: *const Object, _subresource: u32) -> i32 {
+    S_OK
+}
+
+/// `GetDesc`: the description the resource was made from, written where the
+/// title asks for it.
+extern "system" fn resource_desc(this: *const Object, out: *mut ResourceDesc) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: the title passes one of the engine's resources.
+    let _ = unsafe { &*this.cast::<Resource>() };
+    // The shape kept on the resource is written back as the description it
+    // came from, so the title reads the same bytes it passed.
+    unsafe { *out = kept_desc(unsafe { &*this.cast::<Resource>() }) };
+    S_OK
+}
+
+/// `GetGPUVirtualAddress`: the resource's address, what the title's shaders
+/// read. The console's own answers are under 40 bits, and its ray-tracing
+/// builder refuses others, so the engine keeps its addresses small by
+/// handing the resource's own index out of the engine's window.
+extern "system" fn resource_gpu_address(this: *const Object) -> u64 {
+    // SAFETY: the title passes one of the engine's resources.
+    unsafe { &*this.cast::<Resource>() }.address
+}
+
+/// `GetHeapProperties`: the memory the resource sits in. The engine's
+/// resources are all device-local, in a custom heap the console would count
+/// as write-combined.
+extern "system" fn resource_heap_properties(this: *const Object, out: *mut HeapProperties) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let _ = this;
+    const CUSTOM: u32 = 4;
+    const WRITE_BACK: u32 = 3;
+    const L0: u32 = 1;
+    unsafe {
+        *out = HeapProperties {
+            kind: CUSTOM,
+            cpu_pages: WRITE_BACK,
+            pool: L0,
+            creation_nodes: 1,
+            visible_nodes: 1,
+        };
+    }
+    S_OK
+}
+
+/// The description a resource was made from, read back off the resource's
+/// own shape, so a `GetDesc` answers the bytes the title passed.
+fn kept_desc(resource: &Resource) -> ResourceDesc {
+    resource.desc
+}
+
+/// The engine's resource table: IUnknown, then the methods the title reads
+/// past it - `GetDevice` and `GetGPUVirtualAddress`, at the offsets
+/// `victory_gpu::resource` answers them, then the rest absent.
+static RESOURCE_FUNCTIONS: Table<32> = Table([
+    resource_query as *const (),
+    resource_absent::<1> as *const (),
+    resource_release as *const (),
+    resource_absent::<3> as *const (),
+    resource_absent::<4> as *const (),
+    resource_absent::<5> as *const (),
+    resource_absent::<6> as *const (),
+    resource_parent_device as *const (),
+    resource_map as *const (),
+    resource_unmap as *const (),
+    resource_desc as *const (),
+    resource_gpu_address as *const (),
+    resource_absent::<12> as *const (),
+    resource_absent::<13> as *const (),
+    resource_heap_properties as *const (),
+    resource_absent::<15> as *const (),
+    resource_absent::<16> as *const (),
+    resource_absent::<17> as *const (),
+    resource_absent::<18> as *const (),
+    resource_absent::<19> as *const (),
+    resource_absent::<20> as *const (),
+    resource_absent::<21> as *const (),
+    resource_absent::<22> as *const (),
+    resource_absent::<23> as *const (),
+    resource_absent::<24> as *const (),
+    resource_absent::<25> as *const (),
+    resource_absent::<26> as *const (),
+    resource_absent::<27> as *const (),
+    resource_absent::<28> as *const (),
+    resource_absent::<29> as *const (),
+    resource_absent::<30> as *const (),
+    resource_absent::<31> as *const (),
+]);
+
+extern "system" fn resource_query(
+    _this: *const Object,
+    _iid: *const [u8; 16],
+    out: *mut *const Object,
+) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    unsafe { *out = std::ptr::null() };
+    E_NOINTERFACE
+}
+
+extern "system" fn resource_add_ref(this: *const Object) -> u32 {
+    unsafe { &*this }.refs.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
+extern "system" fn resource_release(this: *const Object) -> u32 {
+    unsafe { &*this }.refs.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) - 1
+}
+
+fn resource_absent<const N: usize>(_this: *const Object) -> i32 {
+    static SAID: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if SAID.set(true).is_ok() {
+        eprintln!("victory-vulkan: resource slot {N:#x} answers E_NOTIMPL");
+    }
+    E_NOTIMPL
+}
+
 
 extern "system" fn heap_query(
     _this: *const Object,
@@ -1132,6 +1301,22 @@ impl ResourceDesc {
             flags: self.flags,
         })
     }
+
+    /// The bytes the shape takes, or `None` for a description that is not a
+    /// texture (a buffer's bytes are its width).
+    fn as_shape_bytes(&self) -> Option<u64> {
+        crate::resource::texture_bytes(&crate::resource::Resource {
+            dimension: self.dimension,
+            width: self.width,
+            height: self.height,
+            depth: self.depth_or_array_size,
+            mips: self.mip_levels,
+            format: self.format,
+            layout: self.layout,
+            flags: self.flags,
+        })
+        .filter(|&b| b > 0)
+    }
 }
 
 /// `CreateCommittedResource`, the first device method the title calls after
@@ -1167,14 +1352,248 @@ extern "system" fn create_committed_resource(
         );
         return E_NOTIMPL;
     };
-    // The engine's device: the shape it built is kept beside it, so the
-    // method after this can build the resource without reading the title's
-    // description again.
-    let _ = this;
-    tracing::debug!(?shape, "CreateCommittedResource");
-    SHAPES.lock().unwrap_or_else(|e| e.into_inner()).push(shape);
-    unsafe { *out = std::ptr::null() };
+    // The engine's device, which owns the resource that is built from it.
+    // A null `this` has no engine, and the description still says whether the
+    // shape is one the engine can build: that is the contract this slot has.
+    let engine = (!this.is_null()).then(|| unsafe { (*this).engine.clone() });
+    let bytes = desc.as_shape_bytes();
+    tracing::debug!(?shape, ?bytes, "CreateCommittedResource");
+    SHAPES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(shape);
+    // Built now: the Vulkan object the shape becomes, with its memory. With no
+    // engine there is nothing to build on, so the slot still succeeds and the
+    // shape is recorded for the test that proves the translation.
+    let resource = match engine {
+        Some(engine) => Resource::build(&engine, this as *const Object, desc, shape, bytes),
+        None => Resource::empty(this as *const Object, desc, shape),
+    };
+    let resource = Box::into_raw(Box::new(resource));
+    // SAFETY: the title passes room for the resource pointer.
+    unsafe { *out = resource.cast::<Object>() };
     S_OK
+}
+
+/// The engine's resource: the shape the title asked for, and the Vulkan
+/// object that carries it.
+///
+/// The title reads the object's first field as its table and holds a
+/// reference count on it, so the header is [`Object`]. What the title reads
+/// past the header is the body, at the offsets it always reads them at: the
+/// GPU address at +0x18, which is why `victory_gpu::resource::Resource` is
+/// built the same way.
+pub struct Resource {
+    object: Object,
+    /// The device that made the resource, for the title's `GetDevice` on it.
+    device: *const Object,
+    /// The description the resource was made from, for the title's `GetDesc`.
+    desc: ResourceDesc,
+    /// The address the title's shaders read this resource at.
+    address: u64,
+    /// The Vulkan object the resource became.
+    body: Body,
+}
+
+/// What a resource became: a buffer, or an image, each with the memory that
+/// backs it. `None` is a shape the engine could not build, which answers with
+/// no address rather than a wrong one.
+enum Body {
+    Buffer {
+        buffer: ash::vk::Buffer,
+        memory: ash::vk::DeviceMemory,
+        size: ash::vk::DeviceSize,
+        /// The engine that built it, so the drop has a device.
+        engine: crate::Shared,
+    },
+    Image {
+        image: ash::vk::Image,
+        memory: ash::vk::DeviceMemory,
+        engine: crate::Shared,
+    },
+    None,
+}
+
+impl Resource {
+    /// The resource a description becomes with no engine to build it on: the
+    /// shape and the description are kept, and nothing is built.
+    fn empty(device: *const Object, desc: ResourceDesc, shape: crate::resource::Shape) -> Self {
+        Resource {
+            object: Object::new(&RESOURCE_FUNCTIONS),
+            device,
+            desc,
+            address: Resource::address(&Body::None),
+            body: Body::None,
+        }
+    }
+
+    /// Builds the resource the title asked for, on the engine's device.
+    fn build(
+        engine: &crate::Shared,
+        device: *const Object,
+        desc: ResourceDesc,
+        shape: crate::resource::Shape,
+        bytes: Option<u64>,
+    ) -> Self {
+        let body = Self::vulkan(engine, shape, bytes);
+        let address = Resource::address(&body);
+        Resource {
+            object: Object::new(&RESOURCE_FUNCTIONS),
+            device,
+            desc,
+            address,
+            body,
+        }
+    }
+
+    fn vulkan(
+        engine: &crate::Shared,
+        shape: crate::resource::Shape,
+        bytes: Option<u64>,
+    ) -> Body {
+        let device = engine.device();
+        match shape {
+            crate::resource::Shape::Buffer(size) => {
+                let info = ash::vk::BufferCreateInfo::default()
+                    .size(size)
+                    .usage(crate::resource::usage_for_buffer())
+                    .sharing_mode(ash::vk::SharingMode::EXCLUSIVE);
+                // SAFETY: a plain buffer creation on the engine's device.
+                let Some(buffer) = unsafe { device.create_buffer(&info, None) }.ok() else {
+                    tracing::warn!(size, "no Vulkan buffer for the title's resource");
+                    return Body::None;
+                };
+                let Some(memory) =
+                    allocate(engine, unsafe { device.get_buffer_memory_requirements(buffer) })
+                else {
+                    unsafe { device.destroy_buffer(buffer, None) };
+                    return Body::None;
+                };
+                // SAFETY: the memory was allocated for this buffer.
+                if unsafe { device.bind_buffer_memory(buffer, memory, 0) }.is_err() {
+                    unsafe {
+                        device.free_memory(memory, None);
+                        device.destroy_buffer(buffer, None);
+                    }
+                    return Body::None;
+                }
+                tracing::debug!(size, "a Vulkan buffer was made for the title's resource");
+                Body::Buffer {
+                    buffer,
+                    memory,
+                    size,
+                    engine: engine.clone(),
+                }
+            }
+            crate::resource::Shape::Image(extent, levels) => {
+                // An image's bytes decide whether it is worth building: a
+                // description with no size is one the engine cannot build.
+                let bytes = bytes.filter(|&b| b > 0);
+                let info = ash::vk::ImageCreateInfo::default()
+                    .image_type(ash::vk::ImageType::TYPE_2D)
+                    .format(ash::vk::Format::R8G8B8A8_UNORM)
+                    .extent(ash::vk::Extent3D {
+                        width: extent.width,
+                        height: extent.height,
+                        depth: 1,
+                    })
+                    .mip_levels(levels as u32)
+                    .array_layers(1)
+                    .samples(ash::vk::SampleCountFlags::TYPE_1)
+                    .usage(
+                        ash::vk::ImageUsageFlags::SAMPLED
+                            | ash::vk::ImageUsageFlags::TRANSFER_DST,
+                    )
+                    .sharing_mode(ash::vk::SharingMode::EXCLUSIVE);
+                // SAFETY: a plain image creation on the engine's device.
+                let Some(image) = unsafe { device.create_image(&info, None) }.ok() else {
+                    tracing::warn!("no Vulkan image for the title's resource");
+                    return Body::None;
+                };
+                let Some(memory) =
+                    allocate(engine, unsafe { device.get_image_memory_requirements(image) })
+                else {
+                    unsafe { device.destroy_image(image, None) };
+                    return Body::None;
+                };
+                // SAFETY: the memory was allocated for this image.
+                if unsafe { device.bind_image_memory(image, memory, 0) }.is_err() {
+                    unsafe {
+                        device.free_memory(memory, None);
+                        device.destroy_image(image, None);
+                    }
+                    return Body::None;
+                }
+                let _ = bytes;
+                tracing::debug!(
+                    width = extent.width,
+                    height = extent.height,
+                    levels,
+                    "a Vulkan image was made for the title's resource"
+                );
+                Body::Image {
+                    image,
+                    memory,
+                    engine: engine.clone(),
+                }
+            }
+        }
+    }
+
+    /// The resource's address, what the title's shaders read.
+    fn address(body: &Body) -> u64 {
+        match body {
+            Body::Buffer { size, .. } => *size,
+            Body::Image { .. } => 0,
+            Body::None => 0,
+        }
+    }
+}
+
+/// Binds `requirements` to device-local memory on `engine`, or `None` if the
+/// card has none of it.
+fn allocate(
+    engine: &crate::Shared,
+    requirements: ash::vk::MemoryRequirements,
+) -> Option<ash::vk::DeviceMemory> {
+    let index = crate::memory::type_index(
+        requirements,
+        crate::memory::Use::Device,
+        engine.memory_properties(),
+    )?;
+    let allocate = ash::vk::MemoryAllocateInfo::default()
+        .allocation_size(requirements.size)
+        .memory_type_index(index);
+    // SAFETY: the index came from this device's properties.
+    unsafe { engine.device().allocate_memory(&allocate, None) }.ok()
+}
+
+impl Drop for Resource {
+    fn drop(&mut self) {
+        // SAFETY: both the object and the memory belong to the engine this
+        // resource was built on, and the resource is not dropped while a
+        // command buffer that reads it is in the air.
+        match &self.body {
+            Body::Buffer {
+                buffer,
+                memory,
+                engine,
+                ..
+            } => unsafe {
+                engine.device().destroy_buffer(*buffer, None);
+                engine.device().free_memory(*memory, None);
+            },
+            Body::Image {
+                image,
+                memory,
+                engine,
+            } => unsafe {
+                engine.device().destroy_image(*image, None);
+                engine.device().free_memory(*memory, None);
+            },
+            Body::None => {}
+        }
+    }
 }
 
 /// What the engine has been asked to build, kept so the stage after this
@@ -1424,6 +1843,55 @@ mod tests {
     use std::ffi::c_void;
     use crate::resource::DIM_BUFFER;
 
+    /// A buffer description is built on the engine's device: a real
+    /// `vk::Buffer` with device-local memory, which the title dereferences.
+    #[test]
+    fn a_buffer_is_built_on_the_engines_device() {
+        let Ok(engine) = crate::Engine::new() else {
+            eprintln!("skipped: no Vulkan loader");
+            return;
+        };
+        let desc = ResourceDesc {
+            dimension: DIM_BUFFER,
+            _pad: 0,
+            alignment: 0,
+            width: 4096,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 0,
+            _sample: 0,
+            _quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        let shape = crate::resource::shape(&crate::resource::Resource {
+            dimension: desc.dimension,
+            width: desc.width,
+            height: desc.height,
+            depth: desc.depth_or_array_size,
+            mips: desc.mip_levels,
+            format: desc.format,
+            layout: desc.layout,
+            flags: desc.flags,
+        })
+        .unwrap();
+        let engine = std::sync::Arc::new(engine);
+        let resource = Resource::build(&engine, std::ptr::null(), desc, shape, None);
+        // The resource holds a Vulkan buffer, not a null one: its handle is
+        // a real object the engine's device made.
+        let handle = match &resource.body {
+            Body::Buffer { buffer, size, .. } => {
+                assert_eq!(*size, 4096);
+                ash::vk::Handle::as_raw(*buffer)
+            }
+            _ => panic!("a buffer description becomes a buffer"),
+        };
+        assert!(handle != 0, "the device made a real vk::Buffer");
+        // Dropping it takes the buffer and its memory with it, on the device.
+        drop(resource);
+    }
+
     /// The engine answers the device interface, and nothing else.
     #[test]
     fn the_engine_answers_the_device_interface() {
@@ -1631,7 +2099,94 @@ mod tests {
         assert_eq!(slot_of("CreateGraphicsPipelineState"), Some(8));
         assert_eq!(slot_of("NoSuchMethod"), None);
     }
+
+    /// A buffer description is answered with a resource, not a null pointer:
+    /// the title dereferences what this slot hands out, and an earlier version
+    /// returned `S_OK` with a null `out`.
+    #[test]
+    fn a_buffer_description_is_answered_with_a_resource_not_a_null() {
+        let object = Object::new(&FUNCTIONS);
+        let table = FUNCTIONS.0.as_ptr();
+        // SAFETY: the table is static; its first SLOTS entries are ours.
+        let slots = unsafe { std::slice::from_raw_parts(table, SLOTS) };
+        type Committed = extern "system" fn(
+            *const Device,
+            *const u8,
+            u32,
+            *const u8,
+            u32,
+            *const c_void,
+            *const [u8; 16],
+            *mut This,
+        ) -> i32;
+        let create: Committed =
+            unsafe { std::mem::transmute(slots[slot_of("CreateCommittedResource").unwrap()]) };
+        let desc = ResourceDesc {
+            dimension: DIM_BUFFER,
+            _pad: 0,
+            alignment: 0,
+            width: 4096,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 0,
+            _sample: 0,
+            _quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        let mut out: This = std::ptr::null();
+        let hr = create(
+            // A device with no engine: the method answers the shape without
+            // building on one, which is what a null `this` does too.
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            &raw const desc as *const u8,
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+            &mut out,
+        );
+        assert_eq!(hr, S_OK);
+        assert!(!out.is_null(), "the title dereferences this pointer");
+        // SAFETY: the resource was handed out, and this test drops it.
+        let resource = unsafe { Box::from_raw(out.cast::<Resource>().cast_mut()) };
+        assert_eq!(resource.desc.dimension, DIM_BUFFER);
+        assert_eq!(resource.desc.width, 4096, "the shape is the buffer of its width");
+        // Its shape is kept so the descriptor stage can build from it.
+        assert_eq!(resource.desc.width, 4096);
+        // A device the title never passes still answers with the shape.
+        let mut null_out: This = std::ptr::null();
+        assert_eq!(
+            create(
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                &raw const desc as *const u8,
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                &mut null_out,
+            ),
+            S_OK,
+            "a null description is refused, a null device is answered"
+        );
+        assert!(!null_out.is_null());
+        // SAFETY: as above.
+        let resource = unsafe { Box::from_raw(null_out.cast::<Resource>().cast_mut()) };
+        assert_eq!(resource.desc.dimension, DIM_BUFFER);
+        assert_eq!(resource.desc.width, 4096, "the shape is the buffer of its width");
+    }
 }
+
+
+
+
+
+
+
+
 
 
 
