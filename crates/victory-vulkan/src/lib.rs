@@ -15,6 +15,7 @@
 //! order Vulkan wants, so a [`Engine`] is safe to build and drop in a test with
 //! no window.
 
+pub mod descriptor;
 pub mod device;
 pub mod instance;
 pub mod memory;
@@ -135,5 +136,6 @@ mod tests {
         assert!(engine.queue_family().count >= 1);
     }
 }
+
 
 
