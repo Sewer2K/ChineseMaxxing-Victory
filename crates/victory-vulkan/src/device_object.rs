@@ -68,15 +68,58 @@ pub const E_NOTIMPL: i32 = 0x8000_4001_u32 as i32;
 
 /// How the answer at the seam is shaped: an interface id, the table for it,
 /// and the version the layouts were checked against.
+///
+/// The body is not decoration. The title's inlined code reads the device's
+/// fields past the object header — `null_constant_buffer` at +0x18, then
+/// `out_of_line` — and the second boot test crashed exactly there
+/// (`#0 ... +0x247870d`, reading past the object). `victory_gpu::device::Device`
+/// is `size_of == 0x58` for the same reason, and asserts it. The engine's
+/// object carries the identical body so the two answers are byte-compatible.
 pub struct Device {
     pub object: Object,
+    /// GPU address of a null constant buffer; none yet.
+    pub null_constant_buffer: u64,
+    /// Byte 0 non-zero: calls the title would otherwise inline come to the
+    /// table. The rest is reserved.
+    pub out_of_line: [u32; 16],
     /// The Vulkan objects the engine's device owns, so a run has them.
     pub engine: crate::Shared,
 }
 
+/// The size the title's inlined code expects the device's header plus body
+/// to be, the same `victory_gpu::device::Device` asserts.
+const _: () = assert!(size_of::<Device>() >= 0x58);
+
 /// `ID3D12Device`, the id the title asks for (and imports as data).
 pub const IID_DEVICE: [u8; 16] = [
     0x1f, 0x98, 0x81, 0x18, 0xb6, 0x1d, 0x57, 0x4b, 0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7,
+];
+
+/// The interface family the D3D12 back end answers, and the engine answers
+/// the same set. The title creates its device as `LEVEL_IIDS[4]`
+/// (`ID3D12Device5`) — which the first boot test showed, by asking for
+/// `5405c344-d457-444e-b4dd-2366e45aee39` and being refused.
+pub const DEVICE_FAMILY: [[u8; 16]; 10] = [
+    // ID3D12Device.
+    [0x1f, 0x98, 0x81, 0x18, 0xb6, 0x1d, 0x57, 0x4b, 0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7],
+    // ID3D12Device1.
+    [0x80, 0xce, 0xac, 0x77, 0x8e, 0x63, 0x65, 0x4e, 0x88, 0x95, 0xc1, 0xf2, 0x33, 0x86, 0x86, 0x3e],
+    // ID3D12Device2.
+    [0x1e, 0xa4, 0xba, 0x30, 0x5b, 0xb1, 0x5c, 0x47, 0xa0, 0xbb, 0x1a, 0xf5, 0xc5, 0xb6, 0x43, 0x28],
+    // ID3D12Device3.
+    [0x15, 0xdc, 0xda, 0x81, 0xad, 0x2b, 0x92, 0x43, 0x93, 0xc5, 0x10, 0x13, 0x45, 0xc4, 0xaa, 0x98],
+    // ID3D12Device4.
+    [0x17, 0xdf, 0x65, 0xe8, 0xee, 0xa9, 0xf9, 0x46, 0xa4, 0x63, 0x30, 0x98, 0x31, 0x5a, 0xa2, 0xe5],
+    // ID3D12Device5: what the title actually asks for.
+    [0x44, 0xc3, 0x05, 0x54, 0x57, 0xd4, 0x4e, 0x44, 0xb4, 0xdd, 0x23, 0x66, 0xe4, 0x5a, 0xee, 0x39],
+    // ID3D12Device6.
+    [0x3b, 0x17, 0x4f, 0x8b, 0x4e, 0x48, 0x67, 0x4b, 0x8c, 0xcf, 0x9f, 0xfa, 0x99, 0x53, 0x9a, 0xc1],
+    // ID3D12Device7.
+    [0x0d, 0x5f, 0x32, 0xbb, 0x5c, 0xc9, 0xc1, 0x43, 0xa0, 0x4a, 0xe4, 0x77, 0x74, 0x5c, 0x19, 0x2c],
+    // ID3D12Device8.
+    [0x0d, 0x9f, 0x9f, 0xe2, 0x9b, 0x9b, 0x9f, 0x4a, 0x0e, 0xb7, 0x9b, 0xb1, 0x72, 0x8c, 0x0e, 0x1a],
+    // ID3D12Device11.
+    [0x54, 0x93, 0x52, 0x4f, 0x3e, 0x4a, 0x41, 0x44, 0x8b, 0x04, 0x36, 0xf4, 0x20, 0x0c, 0x05, 0x21],
 ];
 
 /// The version the title's device layouts were checked against, the same
@@ -91,10 +134,10 @@ pub enum DeviceError {
     NoInterface,
 }
 
-/// Whether `iid` is one the engine answers: the device, as the title imports
-/// it. No DXGI side yet, unlike the D3D12 answer.
+/// Whether `iid` is one the engine answers: the device interface family, the
+/// same ten `DEVICE_IIDS` the D3D12 back end answers. No DXGI side yet.
 pub fn answers(iid: &[u8; 16]) -> bool {
-    iid == &IID_DEVICE
+    DEVICE_FAMILY.contains(iid)
 }
 
 /// A table slot with no Vulkan path yet: log it once, and fail the way the
@@ -190,6 +233,13 @@ pub fn device(engine: crate::Shared) -> Result<&'static Device, DeviceError> {
     Ok(ENGINE.get_or_init(|| {
         Box::leak(Box::new(Device {
             object: Object::new(&FUNCTIONS),
+            null_constant_buffer: 0,
+            // Byte 0 set, as the D3D12 device's is: calls the title would
+            // inline come to the table, so the engine answers them rather
+            // than the title executing a host code path.
+            out_of_line: [
+                1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
             engine,
         }))
     }))
@@ -221,6 +271,34 @@ mod tests {
         assert!(answers(&IID_DEVICE));
         let dxgi = [0x4b, 0x36, 0x3e, 0x4c, 0x44, 0xe0, 0x8a, 0x4a, 0x8c, 0x9f, 0x5d, 0x0e, 0x1a, 0x2b, 0x3c, 0x4d];
         assert!(!answers(&dxgi));
+    }
+
+    /// The engine answers the same ten levels the D3D12 back end answers,
+    /// including the `ID3D12Device5` the title actually asks for — the one
+    /// the first boot test showed being refused.
+    #[test]
+    fn the_engine_answers_every_level_the_d3d12_back_end_does() {
+        for (index, iid) in DEVICE_FAMILY.iter().enumerate() {
+            assert!(answers(iid), "level {index}");
+        }
+        assert_eq!(DEVICE_FAMILY.len(), 10);
+        assert!(answers(&DEVICE_FAMILY[5]), "ID3D12Device5");
+    }
+
+    /// The memory-order bytes of `ID3D12Device5` are what the boot test's
+    /// log printed as `5405c344-d457-444e-b4dd-2366e45aee39`.
+    #[test]
+    fn the_device_five_id_is_the_one_the_boot_test_logged() {
+        // The GUID text, field by field, in memory order.
+        let d5 = &DEVICE_FAMILY[5];
+        assert_eq!(d5[0], 0x44);
+        assert_eq!(d5[1], 0xc3);
+        assert_eq!(d5[2], 0x05);
+        assert_eq!(d5[3], 0x54);
+        assert_eq!(d5[4], 0x57);
+        assert_eq!(d5[5], 0xd4);
+        assert_eq!(d5[6], 0x4e);
+        assert_eq!(d5[7], 0x44);
     }
 
     /// IUnknown's three slots are answered by the table, and the device
