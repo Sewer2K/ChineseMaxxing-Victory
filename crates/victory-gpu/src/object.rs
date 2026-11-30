@@ -1,4 +1,4 @@
-//! What every console graphics object starts with: a function table
+﻿//! What every console graphics object starts with: a function table
 //! pointer, bookkeeping bits and a reference count. Tables begin with
 //! IUnknown's three slots. Our objects are static and never destroyed.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -315,7 +315,7 @@ extern "system" fn missing<const KIND: usize, const SLOT: usize>() -> HRESULT {
 /// The return address of whoever called our caller, as `+offset` into its
 /// module.
 #[inline(never)]
-fn caller() -> String {
+pub fn caller() -> String {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
@@ -571,3 +571,4 @@ mod tests {
         slot::<extern "system" fn(This) -> u32>(fence, 0x10)(fence);
     }
 }
+

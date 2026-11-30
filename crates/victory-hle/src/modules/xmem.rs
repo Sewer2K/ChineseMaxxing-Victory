@@ -1,4 +1,4 @@
-//! `xmem.dll`: console memory, served from host memory. The GPU side works
+﻿//! `xmem.dll`: console memory, served from host memory. The GPU side works
 //! from CPU addresses (unified memory), so memory types and bandwidth
 //! classes change nothing here; what constrains addresses (alignment,
 //! 2 MiB pages, address-bit limits) is honoured.
@@ -243,6 +243,7 @@ pub extern "system" fn XMemVirtualAlloc(
                 kind = format_args!("{kind:#x}"),
                 flags = format_args!("{flags:#x}"),
                 %error,
+                refused_from = %victory_gpu::object::caller(),
                 "XMemVirtualAlloc refused"
             );
         }
@@ -4007,3 +4008,4 @@ mod tests {
         assert_eq!(classify_gpu_protection(PAGE_NOACCESS | PAGE_GRAPHICS_NOACCESS), GpuProtection::Keep);
     }
 }
+
