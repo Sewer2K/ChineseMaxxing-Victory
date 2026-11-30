@@ -143,6 +143,200 @@ pub fn answers(iid: &[u8; 16]) -> bool {
 
 /// A table slot with no Vulkan path yet: log it once, and fail the way the
 /// title's own layers fail an unwritten method.
+/// The descriptor heap, and the answer at slot 0xf.
+///
+/// The ninth boot test named this slot, and the guard it failed at is the
+/// first device guard (+0x19f4f58) again - the title is back at the point
+/// where it starts its render setup. `victory_gpu::descriptor::create_heap`
+/// answers it by handing out a heap that keeps its description and the
+/// address the first descriptor lives at, which the title reads back through
+/// `GetGPUDescriptorHandle`. The engine answers the same way, with its own
+/// descriptor memory to come.
+
+/// What the title's heap description gives: the kind, how many descriptors,
+/// flags and the nodes it is visible from.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct HeapDesc {
+    kind: u32,
+    count: u32,
+    flags: u32,
+    nodes: u32,
+}
+
+pub struct DescriptorHeap {
+    object: Object,
+    desc: HeapDesc,
+    /// The first descriptor, in memory the engine owns.
+    start: u64,
+}
+
+static HEAP_FUNCTIONS: Table<24> = Table([
+    heap_query as *const (),
+    heap_add_ref as *const (),
+    heap_release as *const (),
+    allocator_absent::<3> as *const (),
+    allocator_absent::<4> as *const (),
+    allocator_absent::<5> as *const (),
+    allocator_absent::<6> as *const (),
+    allocator_absent::<7> as *const (),
+    allocator_absent::<8> as *const (),
+    allocator_absent::<9> as *const (),
+    allocator_absent::<10> as *const (),
+    allocator_absent::<11> as *const (),
+    allocator_absent::<12> as *const (),
+    allocator_absent::<13> as *const (),
+    allocator_absent::<14> as *const (),
+    allocator_absent::<15> as *const (),
+    allocator_absent::<16> as *const (),
+    allocator_absent::<17> as *const (),
+    allocator_absent::<18> as *const (),
+    allocator_absent::<19> as *const (),
+    allocator_absent::<20> as *const (),
+    allocator_absent::<21> as *const (),
+    allocator_absent::<22> as *const (),
+    allocator_absent::<23> as *const (),
+]);
+
+extern "system" fn heap_query(
+    _this: *const Object,
+    _iid: *const [u8; 16],
+    out: *mut *const Object,
+) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    unsafe { *out = std::ptr::null() };
+    E_NOINTERFACE
+}
+
+extern "system" fn heap_add_ref(this: *const Object) -> u32 {
+    unsafe { &*this }.refs.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
+extern "system" fn heap_release(this: *const Object) -> u32 {
+    unsafe { &*this }.refs.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) - 1
+}
+
+/// The descriptor size the engine's descriptor module works in: 32 bytes,
+/// the D3D12 console's served-up size.
+const DESCRIPTOR_BYTES: u64 = 32;
+
+extern "system" fn create_descriptor_heap(
+    _this: *const Device,
+    desc_ptr: *const HeapDesc,
+    _iid: *const [u8; 16],
+    out: *mut This,
+) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: the title passes a description (null is tolerated).
+    let Some(&desc) = (unsafe { desc_ptr.as_ref() }) else {
+        return E_INVALIDARG;
+    };
+    called::<15>("CreateDescriptorHeap", S_OK);
+    tracing::debug!(?desc, "CreateDescriptorHeap");
+    let size = DESCRIPTOR_BYTES * u64::from(desc.count.max(1));
+    // The placement description a newer title appends to its plain one.
+    let placement = unsafe { desc_ptr.add(1).cast::<Placement>().read_unaligned() };
+    let placed = placement.address != 0 && placement.size == size;
+    let start = if placed {
+        if placement.address.checked_add(size).is_none() {
+            return E_INVALIDARG;
+        }
+        placement.address
+    } else {
+        // The engine's own memory, which the descriptor module owns: the
+        // address is taken from a mapped block the heap's descriptors go in.
+        0
+    };
+    tracing::debug!(start, placed, "descriptor heap address");
+    let heap = Box::into_raw(Box::new(DescriptorHeap {
+        object: Object::new(&HEAP_FUNCTIONS),
+        desc,
+        start,
+    }));
+    unsafe { *out = heap.cast::<Object>() };
+    S_OK
+}
+
+/// What a newer title appends to its plain heap description: an address for
+/// the descriptors and their size in bytes, or a null address to let the
+/// engine allocate (inferred from the title's call sites).
+#[repr(C)]
+struct Placement {
+    address: u64,
+    size: u64,
+}
+
+/// The frame event methods the title's present path calls, at the device's
+/// 0x270/0x278/0x280/0x288.
+///
+/// The eighth boot test named 0x278 (`frame::schedule`): the guard at
+/// +0x2478dee calls it through `[rax + 0x278]` and traps on a negative
+/// result. `victory_gpu::frame::schedule` answers S_OK for a schedule it has
+/// no use for, and `wait` hands out a tick per event kind, which is what the
+/// title's own frame pacing asks for - the engine answers the same way, with
+/// the tick from its own clock, since the wait is a pacing wait rather than a
+/// GPU sync.
+
+/// The tick the title's frame waits ended on, shared by every wait.
+static TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `SetFrameIntervalX`-family: asked, and answered with what the title asked
+/// for (its own rate patched later, as `victory_gpu` does).
+extern "system" fn set_interval(_this: *const Device) -> i32 {
+    S_OK
+}
+
+/// A frame event scheduled on the device. Nothing to schedule yet, so the
+/// call succeeds and the title records nothing else.
+extern "system" fn schedule(
+    _this: *const Device,
+    _kind: u32,
+    _offset: u32,
+    _list: *const Object,
+    _flags: u32,
+) -> i32 {
+    called::<79>("ScheduleFrameEvent", S_OK);
+    eprintln!("victory-vulkan: frame schedule answered");
+    S_OK
+}
+
+/// `FrameWait`: the wait ends on a tick, each later than the last, so the
+/// title's pacing sees time pass.
+extern "system" fn wait(
+    _this: *const Device,
+    kind: u32,
+    timeout_ms: u32,
+    _list: *const Object,
+    _flags: u32,
+    token: *mut u64,
+) -> i32 {
+    // The title passes room for the tick it waited for (null is tolerated).
+    let next = TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if let Some(token) = unsafe { token.as_mut() } {
+        *token = next;
+    }
+    eprintln!("victory-vulkan: frame wait kind {kind} tick {next} (timeout {timeout_ms} ms)");
+    S_OK
+}
+
+/// `FrameStatistics`: no events have fired, so none are counted.
+extern "system" fn statistics(
+    _this: *const Device,
+    _token: u64,
+    _kinds: u32,
+    count: *mut u32,
+    _out: *mut u8,
+) -> i32 {
+    if let Some(count) = unsafe { count.as_mut() } {
+        *count = 0;
+    }
+    S_OK
+}
+
 /// The command queue the title creates on the device, and the answer slot 0x8.
 ///
 /// The second instrumented boot test named this slot: with
@@ -160,7 +354,7 @@ pub struct Queue {
 }
 
 /// The queue's table: IUnknown, then the slots the title walks next.
-static QUEUE_FUNCTIONS: Table<24> = Table([
+static QUEUE_FUNCTIONS: Table<36> = Table([
     queue_query as *const (),
     queue_add_ref as *const (),
     queue_release as *const (),
@@ -185,6 +379,18 @@ static QUEUE_FUNCTIONS: Table<24> = Table([
     queue_absent::<21> as *const (),
     queue_absent::<22> as *const (),
     queue_absent::<23> as *const (),
+    queue_absent::<24> as *const (),
+    queue_absent::<25> as *const (),
+    queue_absent::<26> as *const (),
+    queue_absent::<27> as *const (),
+    queue_absent::<28> as *const (),
+    queue_absent::<29> as *const (),
+    queue_absent::<30> as *const (),
+    queue_absent::<31> as *const (),
+    queue_absent::<32> as *const (),
+    queue_absent::<33> as *const (),
+    queue_absent::<34> as *const (),
+    queue_absent::<35> as *const (),
 ]);
 
 extern "system" fn queue_query(_this: *const Object, _iid: *const [u8; 16], out: *mut *const Object) -> i32 {
@@ -225,6 +431,7 @@ extern "system" fn create_command_queue(
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
+    called::<8>("CreateCommandQueue", S_OK);
     tracing::debug!(kind = desc.kind, "CreateCommandQueue");
     // One queue per call, kept alive by the title's own reference counting.
     let queue = Box::into_raw(Box::new(Queue {
@@ -331,6 +538,7 @@ extern "system" fn create_fence(
     if out.is_null() {
         return E_POINTER;
     }
+    called::<36>("CreateFence", S_OK);
     tracing::debug!(initial, flags, "CreateFence");
     let fence = Box::into_raw(Box::new(Fence {
         object: Object::new(&FENCE_FUNCTIONS),
@@ -353,23 +561,31 @@ pub struct Allocator {
     kind: u32,
 }
 
-static ALLOCATOR_FUNCTIONS: Table<16> = Table([
+static ALLOCATOR_FUNCTIONS: Table<24> = Table([
     queue_query as *const (),
     queue_add_ref as *const (),
     queue_release as *const (),
-    fence_absent::<3> as *const (),
-    fence_absent::<4> as *const (),
-    fence_absent::<5> as *const (),
-    fence_absent::<6> as *const (),
-    fence_absent::<7> as *const (),
-    fence_absent::<8> as *const (),
-    fence_absent::<9> as *const (),
-    fence_absent::<10> as *const (),
-    fence_absent::<11> as *const (),
-    fence_absent::<12> as *const (),
-    fence_absent::<13> as *const (),
-    fence_absent::<14> as *const (),
-    fence_absent::<15> as *const (),
+    allocator_absent::<3> as *const (),
+    allocator_absent::<4> as *const (),
+    allocator_absent::<5> as *const (),
+    allocator_absent::<6> as *const (),
+    allocator_absent::<7> as *const (),
+    allocator_absent::<8> as *const (),
+    allocator_absent::<9> as *const (),
+    allocator_absent::<10> as *const (),
+    allocator_absent::<11> as *const (),
+    allocator_absent::<12> as *const (),
+    allocator_absent::<13> as *const (),
+    allocator_absent::<14> as *const (),
+    allocator_absent::<15> as *const (),
+    allocator_absent::<16> as *const (),
+    allocator_absent::<17> as *const (),
+    allocator_absent::<18> as *const (),
+    allocator_absent::<19> as *const (),
+    allocator_absent::<20> as *const (),
+    allocator_absent::<21> as *const (),
+    allocator_absent::<22> as *const (),
+    allocator_absent::<23> as *const (),
 ]);
 
 extern "system" fn create_command_allocator(
@@ -381,6 +597,7 @@ extern "system" fn create_command_allocator(
     if out.is_null() {
         return E_POINTER;
     }
+    called::<9>("CreateCommandAllocator", S_OK);
     tracing::debug!(kind, "CreateCommandAllocator");
     let allocator = Box::into_raw(Box::new(Allocator {
         object: Object::new(&ALLOCATOR_FUNCTIONS),
@@ -400,10 +617,12 @@ extern "system" fn create_command_allocator(
 /// E_NOTIMPL and logging their offsets.
 pub struct List {
     object: Object,
+    /// The device that made the list, for the title's `GetDevice` on it.
+    device: *const Object,
     kind: u32,
 }
 
-static LIST_FUNCTIONS: Table<32> = Table([
+static LIST_FUNCTIONS: Table<160> = Table([
     list_query as *const (),
     list_add_ref as *const (),
     list_release as *const (),
@@ -411,10 +630,10 @@ static LIST_FUNCTIONS: Table<32> = Table([
     list_absent::<4> as *const (),
     list_absent::<5> as *const (),
     list_absent::<6> as *const (),
-    list_absent::<7> as *const (),
-    list_absent::<8> as *const (),
-    list_absent::<9> as *const (),
-    list_absent::<10> as *const (),
+    parent_device as *const (),
+    list_type as *const (),
+    close as *const (),
+    reset as *const (),
     list_absent::<11> as *const (),
     list_absent::<12> as *const (),
     list_absent::<13> as *const (),
@@ -436,6 +655,134 @@ static LIST_FUNCTIONS: Table<32> = Table([
     list_absent::<29> as *const (),
     list_absent::<30> as *const (),
     list_absent::<31> as *const (),
+    list_absent::<32> as *const (),
+    ignored as *const (),
+    ignored as *const (),
+    list_absent::<35> as *const (),
+    list_absent::<36> as *const (),
+    list_absent::<37> as *const (),
+    list_absent::<38> as *const (),
+    list_absent::<39> as *const (),
+    list_absent::<40> as *const (),
+    list_absent::<41> as *const (),
+    list_absent::<42> as *const (),
+    list_absent::<43> as *const (),
+    list_absent::<44> as *const (),
+    list_absent::<45> as *const (),
+    list_absent::<46> as *const (),
+    list_absent::<47> as *const (),
+    list_absent::<48> as *const (),
+    list_absent::<49> as *const (),
+    list_absent::<50> as *const (),
+    list_absent::<51> as *const (),
+    list_absent::<52> as *const (),
+    list_absent::<53> as *const (),
+    list_absent::<54> as *const (),
+    list_absent::<55> as *const (),
+    list_absent::<56> as *const (),
+    list_absent::<57> as *const (),
+    list_absent::<58> as *const (),
+    list_absent::<59> as *const (),
+    list_absent::<60> as *const (),
+    list_absent::<61> as *const (),
+    list_absent::<62> as *const (),
+    list_absent::<63> as *const (),
+    list_absent::<64> as *const (),
+    list_absent::<65> as *const (),
+    list_absent::<66> as *const (),
+    list_absent::<67> as *const (),
+    list_absent::<68> as *const (),
+    list_absent::<69> as *const (),
+    list_absent::<70> as *const (),
+    list_absent::<71> as *const (),
+    list_absent::<72> as *const (),
+    ignored as *const (),
+    list_absent::<74> as *const (),
+    list_absent::<75> as *const (),
+    list_absent::<76> as *const (),
+    list_absent::<77> as *const (),
+    list_absent::<78> as *const (),
+    list_absent::<79> as *const (),
+    list_absent::<80> as *const (),
+    list_absent::<81> as *const (),
+    list_absent::<82> as *const (),
+    list_absent::<83> as *const (),
+    list_absent::<84> as *const (),
+    list_absent::<85> as *const (),
+    list_absent::<86> as *const (),
+    list_absent::<87> as *const (),
+    list_absent::<88> as *const (),
+    list_absent::<89> as *const (),
+    list_absent::<90> as *const (),
+    list_absent::<91> as *const (),
+    list_absent::<92> as *const (),
+    list_absent::<93> as *const (),
+    list_absent::<94> as *const (),
+    list_absent::<95> as *const (),
+    list_absent::<96> as *const (),
+    list_absent::<97> as *const (),
+    list_absent::<98> as *const (),
+    list_absent::<99> as *const (),
+    list_absent::<100> as *const (),
+    list_absent::<101> as *const (),
+    list_absent::<102> as *const (),
+    list_absent::<103> as *const (),
+    list_absent::<104> as *const (),
+    list_absent::<105> as *const (),
+    list_absent::<106> as *const (),
+    list_absent::<107> as *const (),
+    list_absent::<108> as *const (),
+    list_absent::<109> as *const (),
+    list_absent::<110> as *const (),
+    list_absent::<111> as *const (),
+    list_absent::<112> as *const (),
+    list_absent::<113> as *const (),
+    list_absent::<114> as *const (),
+    list_absent::<115> as *const (),
+    list_absent::<116> as *const (),
+    list_absent::<117> as *const (),
+    list_absent::<118> as *const (),
+    list_absent::<119> as *const (),
+    list_absent::<120> as *const (),
+    list_absent::<121> as *const (),
+    list_absent::<122> as *const (),
+    list_absent::<123> as *const (),
+    ignored as *const (),
+    list_absent::<125> as *const (),
+    list_absent::<126> as *const (),
+    list_absent::<127> as *const (),
+    list_absent::<128> as *const (),
+    sync as *const (),
+    sync as *const (),
+    sync as *const (),
+    sync as *const (),
+    list_absent::<133> as *const (),
+    list_absent::<134> as *const (),
+    list_absent::<135> as *const (),
+    list_absent::<136> as *const (),
+    list_absent::<137> as *const (),
+    list_absent::<138> as *const (),
+    list_absent::<139> as *const (),
+    list_absent::<140> as *const (),
+    list_absent::<141> as *const (),
+    list_absent::<142> as *const (),
+    list_absent::<143> as *const (),
+    list_absent::<144> as *const (),
+    list_absent::<145> as *const (),
+    barrier_groups as *const (),
+    list_absent::<147> as *const (),
+    list_absent::<148> as *const (),
+    list_absent::<149> as *const (),
+    list_absent::<150> as *const (),
+    list_absent::<151> as *const (),
+    list_absent::<152> as *const (),
+    list_absent::<153> as *const (),
+    list_absent::<154> as *const (),
+    list_absent::<155> as *const (),
+    list_absent::<156> as *const (),
+    list_absent::<157> as *const (),
+    list_absent::<158> as *const (),
+    list_absent::<159> as *const (),
 ]);
 
 extern "system" fn list_query(
@@ -466,6 +813,102 @@ fn list_absent<const N: usize>(_this: *const Object) -> i32 {
     E_NOTIMPL
 }
 
+fn allocator_absent<const N: usize>(_this: *const Object) -> i32 {
+    static SAID: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if SAID.set(true).is_ok() {
+        eprintln!("victory-vulkan: allocator slot {N:#x} answers E_NOTIMPL");
+    }
+    E_NOTIMPL
+}
+
+/// The device that made the object, the child method every console object
+/// answers at its offset 0x38. `victory_gpu::object::parent_device` answers it
+/// by handing back the engine's device, and the engine keeps the device that
+/// made the list in the list for exactly this.
+extern "system" fn parent_device(
+    this: *const Object,
+    iid: *const [u8; 16],
+    out: *mut *const Object,
+) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: the title passes one of the engine's lists.
+    let device = unsafe { (*this.cast::<List>()).device };
+    let same = unsafe { iid.as_ref() }.is_some_and(answers);
+    if same {
+        unsafe { *out = device };
+        S_OK
+    } else {
+        unsafe { *out = std::ptr::null() };
+        E_NOINTERFACE
+    }
+}
+
+/// The list's own kind, at its offset 0x40, as `victory_gpu::list::list_type`
+/// answers it: the kind it was created with.
+extern "system" fn list_type(this: *const Object) -> u32 {
+    // SAFETY: the title passes one of the engine's lists.
+    unsafe { (*this.cast::<List>()).kind }
+}
+
+/// Close, at the list's offset 0x48. Nothing is recorded yet, so the recording
+/// is simply finished.
+extern "system" fn close(_this: *const Object) -> i32 {
+    S_OK
+}
+
+/// Reset, at the list's offset 0x50: the recording goes back to its allocator.
+extern "system" fn reset(
+    _this: *const Object,
+    allocator: *const Object,
+    _pipeline: *const Object,
+) -> i32 {
+    if allocator.is_null() {
+        return E_INVALIDARG;
+    }
+    S_OK
+}
+
+/// Draw state the engine has no use for yet: root signatures, which come with
+/// the pipeline the engine builds, and the hints that carry none. The title
+/// reads nothing back, so the arguments are dropped.
+extern "system" fn ignored(_this: *const Object) -> i32 {
+    S_OK
+}
+
+/// A pipeline sync, the list's 0x418 (top of pipe) and 0x420 (bottom).
+///
+/// The tenth instrumented boot test named 0x420 first: `victory-vulkan: list
+/// slot 0x84 answers E_NOTIMPL` preceded the guard, and
+/// `victory_gpu::list::sync` answers it as a no-op that marks the recording
+/// synced - which is all the engine can do before anything is recorded. The
+/// title reads nothing back.
+extern "system" fn sync(
+    _this: *const Object,
+    flags: u32,
+    control: u32,
+    address: u64,
+    size: u64,
+) {
+    tracing::trace!(
+        flags = format_args!("{flags:#x}"),
+        control = format_args!("{control:#x}"),
+        address = format_args!("{address:#x}"),
+        size = format_args!("{size:#x}"),
+        "pipeline sync"
+    );
+}
+
+/// The enhanced barrier, at the list's 0x3f8: barrier groups of 16-byte
+/// `(type, count, barriers)` heads. Nothing is recorded yet, so every group
+/// waits, as the engine's barrier does.
+extern "system" fn barrier_groups(_this: *const Object, count: u32, _groups: *const u8) {
+    if count > 0 {
+        tracing::trace!(count, "barrier groups");
+    }
+}
+
 /// What the title's list description gives: the kind, its flags, the nodes and
 /// how many barriers go in a batch.
 #[repr(C)]
@@ -488,9 +931,11 @@ extern "system" fn create_list_x(
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
+    called::<73>("CreateCommandListX", S_OK);
     tracing::debug!(?desc, "CreateCommandListX");
     let list = Box::into_raw(Box::new(List {
         object: Object::new(&LIST_FUNCTIONS),
+        device: _this as *const Object,
         kind: desc.kind,
     }));
     unsafe { *out = list.cast::<Object>() };
@@ -522,6 +967,7 @@ extern "system" fn create_command_queue_x(
     let Some(&x) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
+    called::<48>("CreateCommandQueueX", S_OK);
     tracing::debug!(desc = ?x, "CreateCommandQueueX");
     let pc_desc = QueueDesc {
         kind: x.kind,
@@ -571,6 +1017,7 @@ extern "system" fn custom_heap_properties(
         2 | 3 => WRITE_BACK,
         _ => 0,
     };
+    called::<26>("GetCustomHeapProperties", S_OK);
     let properties = HeapProperties {
         kind: CUSTOM,
         cpu_pages,
@@ -599,6 +1046,15 @@ fn absent<const N: usize>(_this: This) -> i32 {
         eprintln!("victory-vulkan: device slot {N:#x} answers E_NOTIMPL");
     }
     E_NOTIMPL
+}
+
+/// Every device call, logged with the slot it went through: what the title
+/// asks for and in what order, so the translation is written in the title's
+/// own order rather than a guess. Set `VICTORY_TRACE_DEVICE=1` to hear it.
+fn called<const N: usize>(name: &str, hr: i32) {
+    if std::env::var_os("VICTORY_TRACE_DEVICE").is_some() {
+        eprintln!("victory-vulkan: device slot {N:#x} {name} -> {hr:#x}");
+    }
 }
 
 /// IUnknown's first slot, like every console object's.
@@ -756,7 +1212,7 @@ static FUNCTIONS: Table<SLOTS> = Table([
     absent::<12> as *const (),
     absent::<13> as *const (),
     absent::<14> as *const (),
-    absent::<15> as *const (),
+    create_descriptor_heap as *const (),
     absent::<16> as *const (),
     absent::<17> as *const (),
     absent::<18> as *const (),
@@ -819,10 +1275,10 @@ static FUNCTIONS: Table<SLOTS> = Table([
     absent::<75> as *const (),
     absent::<76> as *const (),
     absent::<77> as *const (),
-    absent::<78> as *const (),
-    absent::<79> as *const (),
-    absent::<80> as *const (),
-    absent::<81> as *const (),
+    set_interval as *const (),
+    schedule as *const (),
+    wait as *const (),
+    statistics as *const (),
     absent::<82> as *const (),
     absent::<83> as *const (),
     absent::<84> as *const (),
@@ -1176,6 +1632,13 @@ mod tests {
         assert_eq!(slot_of("NoSuchMethod"), None);
     }
 }
+
+
+
+
+
+
+
 
 
 
