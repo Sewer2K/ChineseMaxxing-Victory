@@ -246,6 +246,292 @@ struct QueueDesc {
     nodes: u32,
 }
 
+/// The fence the title creates on the device, and the answer at slot 0x24.
+///
+/// The third instrumented boot test named this slot, and the guard it failed
+/// is an HRESULT check (+0x2478826):
+///     call [rax + 0x180]
+///     test esi, esi        ; negative -> trap
+///     jns  ...827
+/// so the fence has to answer with a success. The engine's fence is a console
+/// object like the queue is, with a value the title signals and waits on and
+/// an event the wait can block on, matching what
+/// `victory_gpu::fence` answers.
+pub struct Fence {
+    object: Object,
+    value: std::sync::atomic::AtomicU64,
+    flags: u32,
+}
+
+static FENCE_FUNCTIONS: Table<24> = Table([
+    fence_query as *const (),
+    fence_add_ref as *const (),
+    fence_release as *const (),
+    fence_absent::<3> as *const (),
+    fence_absent::<4> as *const (),
+    fence_absent::<5> as *const (),
+    fence_absent::<6> as *const (),
+    fence_absent::<7> as *const (),
+    fence_absent::<8> as *const (),
+    fence_absent::<9> as *const (),
+    fence_absent::<10> as *const (),
+    fence_absent::<11> as *const (),
+    fence_absent::<12> as *const (),
+    fence_absent::<13> as *const (),
+    fence_absent::<14> as *const (),
+    fence_absent::<15> as *const (),
+    fence_absent::<16> as *const (),
+    fence_absent::<17> as *const (),
+    fence_absent::<18> as *const (),
+    fence_absent::<19> as *const (),
+    fence_absent::<20> as *const (),
+    fence_absent::<21> as *const (),
+    fence_absent::<22> as *const (),
+    fence_absent::<23> as *const (),
+]);
+
+extern "system" fn fence_query(
+    _this: *const Object,
+    _iid: *const [u8; 16],
+    out: *mut *const Object,
+) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    unsafe { *out = std::ptr::null() };
+    E_NOINTERFACE
+}
+
+extern "system" fn fence_add_ref(this: *const Object) -> u32 {
+    unsafe { &*this }.refs.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
+extern "system" fn fence_release(this: *const Object) -> u32 {
+    unsafe { &*this }.refs.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) - 1
+}
+
+fn fence_absent<const N: usize>(_this: *const Object) -> i32 {
+    static SAID: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if SAID.set(true).is_ok() {
+        eprintln!("victory-vulkan: fence slot {N:#x} answers E_NOTIMPL");
+    }
+    E_NOTIMPL
+}
+
+/// `CreateFence`, the device's offset 0x120, the slot the third instrumented
+/// boot test named. The value it starts at and the flags are kept on the fence
+/// the title is handed.
+extern "system" fn create_fence(
+    _this: *const Device,
+    initial: u64,
+    flags: u32,
+    _iid: *const [u8; 16],
+    out: *mut This,
+) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    tracing::debug!(initial, flags, "CreateFence");
+    let fence = Box::into_raw(Box::new(Fence {
+        object: Object::new(&FENCE_FUNCTIONS),
+        value: std::sync::atomic::AtomicU64::new(initial),
+        flags,
+    }));
+    unsafe { *out = fence.cast::<Object>() };
+    S_OK
+}
+
+/// The command allocator the title creates on the device, and the answer at
+/// slot 0x9.
+///
+/// The fifth instrumented boot test named this slot. `victory_gpu::list`
+/// answers it by handing out an object that keeps its kind and nothing else:
+/// a list is created on top of it later, and it holds no queues itself. The
+/// engine's allocator is the same shape.
+pub struct Allocator {
+    object: Object,
+    kind: u32,
+}
+
+static ALLOCATOR_FUNCTIONS: Table<16> = Table([
+    queue_query as *const (),
+    queue_add_ref as *const (),
+    queue_release as *const (),
+    fence_absent::<3> as *const (),
+    fence_absent::<4> as *const (),
+    fence_absent::<5> as *const (),
+    fence_absent::<6> as *const (),
+    fence_absent::<7> as *const (),
+    fence_absent::<8> as *const (),
+    fence_absent::<9> as *const (),
+    fence_absent::<10> as *const (),
+    fence_absent::<11> as *const (),
+    fence_absent::<12> as *const (),
+    fence_absent::<13> as *const (),
+    fence_absent::<14> as *const (),
+    fence_absent::<15> as *const (),
+]);
+
+extern "system" fn create_command_allocator(
+    _this: *const Device,
+    kind: u32,
+    _iid: *const [u8; 16],
+    out: *mut This,
+) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    tracing::debug!(kind, "CreateCommandAllocator");
+    let allocator = Box::into_raw(Box::new(Allocator {
+        object: Object::new(&ALLOCATOR_FUNCTIONS),
+        kind,
+    }));
+    unsafe { *out = allocator.cast::<Object>() };
+    S_OK
+}
+
+/// The command list, and the console variant at slot 0x49.
+///
+/// The sixth instrumented boot test named this slot, and the guard moved again
+/// (+0x2478b7b), so the list has to answer. `victory_gpu::list` reads the
+/// list's kind and flags out of its description and hands out an object the
+/// title records into and later close()s. The engine's list is the same shape
+/// for now: the object and its kind, with the recording slots answering
+/// E_NOTIMPL and logging their offsets.
+pub struct List {
+    object: Object,
+    kind: u32,
+}
+
+static LIST_FUNCTIONS: Table<32> = Table([
+    list_query as *const (),
+    list_add_ref as *const (),
+    list_release as *const (),
+    list_absent::<3> as *const (),
+    list_absent::<4> as *const (),
+    list_absent::<5> as *const (),
+    list_absent::<6> as *const (),
+    list_absent::<7> as *const (),
+    list_absent::<8> as *const (),
+    list_absent::<9> as *const (),
+    list_absent::<10> as *const (),
+    list_absent::<11> as *const (),
+    list_absent::<12> as *const (),
+    list_absent::<13> as *const (),
+    list_absent::<14> as *const (),
+    list_absent::<15> as *const (),
+    list_absent::<16> as *const (),
+    list_absent::<17> as *const (),
+    list_absent::<18> as *const (),
+    list_absent::<19> as *const (),
+    list_absent::<20> as *const (),
+    list_absent::<21> as *const (),
+    list_absent::<22> as *const (),
+    list_absent::<23> as *const (),
+    list_absent::<24> as *const (),
+    list_absent::<25> as *const (),
+    list_absent::<26> as *const (),
+    list_absent::<27> as *const (),
+    list_absent::<28> as *const (),
+    list_absent::<29> as *const (),
+    list_absent::<30> as *const (),
+    list_absent::<31> as *const (),
+]);
+
+extern "system" fn list_query(
+    _this: *const Object,
+    _iid: *const [u8; 16],
+    out: *mut *const Object,
+) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    unsafe { *out = std::ptr::null() };
+    E_NOINTERFACE
+}
+
+extern "system" fn list_add_ref(this: *const Object) -> u32 {
+    unsafe { &*this }.refs.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
+extern "system" fn list_release(this: *const Object) -> u32 {
+    unsafe { &*this }.refs.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) - 1
+}
+
+fn list_absent<const N: usize>(_this: *const Object) -> i32 {
+    static SAID: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if SAID.set(true).is_ok() {
+        eprintln!("victory-vulkan: list slot {N:#x} answers E_NOTIMPL");
+    }
+    E_NOTIMPL
+}
+
+/// What the title's list description gives: the kind, its flags, the nodes and
+/// how many barriers go in a batch.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct ListDesc {
+    kind: u32,
+    flags: u32,
+    nodes: u32,
+    barrier_batch: u32,
+}
+
+extern "system" fn create_list_x(
+    _this: *const Device,
+    desc: *const ListDesc,
+    _allocator: *const Object,
+    _pipeline: *const Object,
+    _iid: *const [u8; 16],
+    out: *mut This,
+) -> i32 {
+    let Some(&desc) = (unsafe { desc.as_ref() }) else {
+        return E_INVALIDARG;
+    };
+    tracing::debug!(?desc, "CreateCommandListX");
+    let list = Box::into_raw(Box::new(List {
+        object: Object::new(&LIST_FUNCTIONS),
+        kind: desc.kind,
+    }));
+    unsafe { *out = list.cast::<Object>() };
+    S_OK
+}
+
+/// The console queue variant: `QueueDescX` and the answer at slot 0x30.
+///
+/// The fourth instrumented boot test named this slot. `victory_gpu::device`
+/// answers it by folding the console description into the PC one and calling
+/// the same `create` — the host picks engines itself, so the extra fields are
+/// read and dropped. The engine does the same, which is why this is one
+/// method that delegates rather than translates.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct QueueDescX {
+    kind: u32,
+    flags: u32,
+    engine_or_pipe: u32,
+    queue: u32,
+}
+
+extern "system" fn create_command_queue_x(
+    _this: *const Device,
+    desc: *const QueueDescX,
+    _iid: *const [u8; 16],
+    out: *mut This,
+) -> i32 {
+    let Some(&x) = (unsafe { desc.as_ref() }) else {
+        return E_INVALIDARG;
+    };
+    tracing::debug!(desc = ?x, "CreateCommandQueueX");
+    let pc_desc = QueueDesc {
+        kind: x.kind,
+        priority: 0,
+        flags: x.flags,
+        nodes: 1,
+    };
+    create_command_queue(_this.cast::<Device>(), &pc_desc, _iid, out)
+}
+
 /// `GetCustomHeapProperties`, the first device method the title's init calls.
 ///
 /// The first boot test under `=vulkan` measured exactly this offset:
@@ -464,7 +750,7 @@ static FUNCTIONS: Table<SLOTS> = Table([
     create_committed_resource as *const (),
     absent::<7> as *const (),
     create_command_queue as *const (),
-    absent::<9> as *const (),
+    create_command_allocator as *const (),
     absent::<10> as *const (),
     absent::<11> as *const (),
     absent::<12> as *const (),
@@ -491,7 +777,7 @@ static FUNCTIONS: Table<SLOTS> = Table([
     absent::<33> as *const (),
     absent::<34> as *const (),
     absent::<35> as *const (),
-    absent::<36> as *const (),
+    create_fence as *const (),
     absent::<37> as *const (),
     absent::<38> as *const (),
     absent::<39> as *const (),
@@ -503,7 +789,7 @@ static FUNCTIONS: Table<SLOTS> = Table([
     absent::<45> as *const (),
     absent::<46> as *const (),
     absent::<47> as *const (),
-    absent::<48> as *const (),
+    create_command_queue_x as *const (),
     absent::<49> as *const (),
     absent::<50> as *const (),
     absent::<51> as *const (),
@@ -528,7 +814,7 @@ static FUNCTIONS: Table<SLOTS> = Table([
     absent::<70> as *const (),
     absent::<71> as *const (),
     absent::<72> as *const (),
-    absent::<73> as *const (),
+    create_list_x as *const (),
     absent::<74> as *const (),
     absent::<75> as *const (),
     absent::<76> as *const (),
@@ -890,6 +1176,14 @@ mod tests {
         assert_eq!(slot_of("NoSuchMethod"), None);
     }
 }
+
+
+
+
+
+
+
+
 
 
 
