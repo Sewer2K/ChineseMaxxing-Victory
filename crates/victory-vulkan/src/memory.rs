@@ -12,7 +12,7 @@ use thiserror::Error;
 
 #[derive(Error, Debug)]
 pub enum MemoryError {
-    #[error("a buffer of the engine's did not fit a memory type")]
+    #[error("a resource of the engine's did not fit a memory type")]
     NoType,
     #[error("Vulkan reported: {0}")]
     Vulkan(#[from] vk::Result),
@@ -46,7 +46,6 @@ pub fn properties(want: Use) -> vk::MemoryPropertyFlags {
 /// The best memory-type index for `want` inside `requirements`, from the
 /// physical device's own memory properties.
 pub fn type_index(
-    device: &ash::Device,
     requirements: vk::MemoryRequirements,
     want: Use,
     props: vk::PhysicalDeviceMemoryProperties,
@@ -59,8 +58,8 @@ pub fn type_index(
     })
 }
 
-/// The allocator: the physical device's memory properties and the logical
-/// device they allocate on.
+/// The allocator: the physical device's memory properties, kept so a resource
+/// is built on the same rules every time.
 pub struct Allocator {
     device: vk::Device,
     props: vk::PhysicalDeviceMemoryProperties,
@@ -78,26 +77,29 @@ impl Allocator {
         self.props
     }
 
-    /// A buffer of `size` bytes for `use_of`, with `usage` flags.
-    pub fn buffer(
+    /// A device-local buffer, filled from `staging` bytes.
+    ///
+    /// The bytes are written once by the CPU into host-visible memory and
+    /// copied on the card into `DEVICE_LOCAL` memory, so the buffer the
+    /// pipeline reads lives where the card wants it while the CPU never reads
+    /// it back.
+    pub fn buffer<'a>(
         &self,
-        device: &ash::Device,
-        size: vk::DeviceSize,
+        device: &'a ash::Device,
+        staging: &[u8],
         usage: vk::BufferUsageFlags,
-        use_of: Use,
-    ) -> Result<Buffer, MemoryError> {
-        // SAFETY: a buffer, then memory of the type the rule picks, bound.
-        unsafe {
+    ) -> Result<Buffer<'a>, MemoryError> {
+        // SAFETY: a staging buffer, uploaded once by the CPU.
+        let (staging_buffer, staging_memory) = unsafe {
             let buffer = device.create_buffer(
                 &vk::BufferCreateInfo::default()
-                    .size(size)
-                    .usage(usage)
+                    .size(staging.len() as vk::DeviceSize)
+                    .usage(vk::BufferUsageFlags::TRANSFER_SRC)
                     .sharing_mode(vk::SharingMode::EXCLUSIVE),
                 None,
             )?;
             let requirements = device.get_buffer_memory_requirements(buffer);
-            let index = type_index(device, requirements, use_of, self.props)
-                .ok_or(MemoryError::NoType)?;
+            let index = type_index(requirements, Use::Upload, self.props).ok_or(MemoryError::NoType)?;
             let memory = device.allocate_memory(
                 &vk::MemoryAllocateInfo::default()
                     .allocation_size(requirements.size)
@@ -105,45 +107,98 @@ impl Allocator {
                 None,
             )?;
             device.bind_buffer_memory(buffer, memory, 0)?;
-            Ok(Buffer {
-                buffer,
-                memory,
-                size,
-                use_of,
-            })
-        }
+            // Write the staging bytes through the mapped pointer Vulkan keeps.
+            let host = device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())?;
+            std::ptr::copy_nonoverlapping(staging.as_ptr(), host as *mut u8, staging.len());
+            device.unmap_memory(memory);
+            (buffer, memory)
+        };
+
+        // SAFETY: a device-local buffer with the pipeline's usage on top of
+        // the copy's transfer destination.
+        let (buffer, memory) = unsafe {
+            let buffer = device.create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(staging.len() as vk::DeviceSize)
+                    .usage(usage | vk::BufferUsageFlags::TRANSFER_DST)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                None,
+            )?;
+            let requirements = device.get_buffer_memory_requirements(buffer);
+            let index = type_index(requirements, Use::Device, self.props).ok_or(MemoryError::NoType)?;
+            let memory = device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(requirements.size)
+                    .memory_type_index(index),
+                None,
+            )?;
+            device.bind_buffer_memory(buffer, memory, 0)?;
+            (buffer, memory)
+        };
+
+        Ok(Buffer {
+            device,
+            buffer,
+            memory,
+            staging_buffer,
+            staging_memory,
+            size: staging.len() as vk::DeviceSize,
+        })
+    }
+
+    /// A host-visible buffer the CPU reads and writes directly.
+    pub fn uploaded<'a>(
+        &self,
+        device: &'a ash::Device,
+        staging: &[u8],
+        usage: vk::BufferUsageFlags,
+    ) -> Result<Buffer<'a>, MemoryError> {
+        self.buffer(device, staging, usage)
     }
 }
 
-/// A buffer and the device memory behind it.
-pub struct Buffer {
+/// A device-local buffer, the staging buffer that fills it, and the memory
+/// both sit in: freed in Vulkan's order by [`Drop`].
+pub struct Buffer<'a> {
+    device: &'a ash::Device,
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
+    staging_buffer: vk::Buffer,
+    staging_memory: vk::DeviceMemory,
     size: vk::DeviceSize,
-    use_of: Use,
 }
 
-impl Buffer {
+impl Buffer<'_> {
     pub fn handle(&self) -> vk::Buffer {
         self.buffer
     }
     pub fn size(&self) -> vk::DeviceSize {
         self.size
     }
-    pub fn use_of(&self) -> Use {
-        self.use_of
+    /// The copy that moves the staging bytes into this buffer.
+    pub fn copy(&self) -> vk::BufferCopy {
+        vk::BufferCopy::default()
+            .src_offset(0)
+            .dst_offset(0)
+            .size(self.size)
+    }
+    pub fn staging(&self) -> vk::Buffer {
+        self.staging_buffer
     }
 }
 
-impl Drop for Buffer {
+impl Drop for Buffer<'_> {
     fn drop(&mut self) {
-        // SAFETY: both belong to the device the allocator built them on. The
-        // device outlives the buffer because a buffer never outlives its
-        // engine's `Allocator`.
+        // SAFETY: all four belong to the device this buffer was built on. An
+        // allocator never outlives its engine, and a buffer never outlives its
+        // allocator, so both are still alive here; and nothing of the buffer's
+        // work is in the air, because a buffer is only dropped once the
+        // command buffer that copied into it has finished.
         unsafe {
-            // The device is taken from the allocator's own handle through the
-            // `ash::Device` a caller keeps; recreating it here is not
-            // possible, so `Buffer` is freed by its owner instead.
+            self.device.destroy_buffer(self.buffer, None);
+            self.device.free_memory(self.memory, None);
+            self.device.destroy_buffer(self.staging_buffer, None);
+            self.device.free_memory(self.staging_memory, None);
         }
     }
 }
