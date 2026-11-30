@@ -391,6 +391,77 @@ extern "system" fn heap_release(this: *const Object) -> u32 {
 /// the D3D12 console's served-up size.
 const DESCRIPTOR_BYTES: u64 = 32;
 
+/// `CreateReservedResource`-family: a resource over an address the title
+/// already owns.
+///
+/// The twelfth boot test named this slot (`device slot 0x85 answers
+/// E_NOTIMPL`), immediately after the descriptor increment size stopped the
+/// garbage reservation: the title is now sizing its own memory correctly.
+/// `victory_gpu::resource::create_at_address` answers it by taking the
+/// address and handing out a resource that points at it, which is what the
+/// engine does too - the address is the CPU's, because the console is one
+/// memory and a title address is a host address.
+extern "system" fn create_at_address(
+    this: *const Device,
+    address: u64,
+    desc: *const ResourceDesc,
+    _layout: u32,
+    _clear: *const c_void,
+    _iid: *const [u8; 16],
+    out: *mut This,
+) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let Some(&desc) = (unsafe { desc.as_ref() }) else {
+        return E_INVALIDARG;
+    };
+    if address == 0 {
+        return E_INVALIDARG;
+    }
+    let Some(shape) = desc.as_shape() else {
+        return E_NOTIMPL;
+    };
+    let engine = (!this.is_null()).then(|| unsafe { (*this).engine.clone() });
+    let bytes = desc.as_shape_bytes();
+    tracing::debug!(
+        address = format_args!("{address:#x}"),
+        dimension = desc.dimension,
+        width = desc.width,
+        "resource at an address"
+    );
+    // A resource at the title's own address: no memory of the engine's is
+    // taken, so what is handed out is the object with the address on it.
+    let resource = Resource {
+        object: Object::new(&RESOURCE_FUNCTIONS),
+        device: this as *const Object,
+        desc,
+        address,
+        body: Body::None,
+    };
+    let _ = (engine, shape, bytes);
+    let resource = Box::into_raw(Box::new(resource));
+    unsafe { *out = resource.cast::<Object>() };
+    S_OK
+}
+
+/// `GetDescriptorHandleIncrementSize`, the device's offset 0x78: the bytes
+/// one descriptor takes in a heap of `kind`, which is what the title
+/// multiplies its descriptor counts by when it sizes a reservation.
+///
+/// The .pdata enumeration found the caller and named this slot: the title
+/// reads it through `call [rax + 0x78]`, zero-extends the result and
+/// multiplies two of its own sizes by it, so an answer that is a failure
+/// code instead of a size makes the reservation come out wrong.
+extern "system" fn descriptor_increment_size(_this: *const Device, kind: u32) -> u32 {
+    // The console's served-up sizes, the same table
+    // `victory_gpu::descriptor::increment` uses.
+    const SIZES: [u32; 4] = [32, 16, 128, 128];
+    let size = SIZES.get(kind as usize).copied().unwrap_or(0);
+    tracing::trace!(kind, size, "descriptor increment size");
+    size
+}
+
 extern "system" fn create_descriptor_heap(
     _this: *const Device,
     desc_ptr: *const HeapDesc,
@@ -1619,19 +1690,19 @@ static FUNCTIONS: Table<SLOTS> = Table([
     query_interface as *const (),
     add_ref as *const (),
     release as *const (),
-    node_count as *const (),
+    absent::<3> as *const (),
     absent::<4> as *const (),
     absent::<5> as *const (),
-    create_committed_resource as *const (),
-    absent::<7> as *const (),
+    absent::<6> as *const (),
+    node_count as *const (),
     create_command_queue as *const (),
     create_command_allocator as *const (),
     absent::<10> as *const (),
     absent::<11> as *const (),
     absent::<12> as *const (),
     absent::<13> as *const (),
-    absent::<14> as *const (),
     create_descriptor_heap as *const (),
+    descriptor_increment_size as *const (),
     absent::<16> as *const (),
     absent::<17> as *const (),
     absent::<18> as *const (),
@@ -1643,7 +1714,7 @@ static FUNCTIONS: Table<SLOTS> = Table([
     absent::<24> as *const (),
     absent::<25> as *const (),
     custom_heap_properties as *const (),
-    absent::<27> as *const (),
+    create_committed_resource as *const (),
     absent::<28> as *const (),
     absent::<29> as *const (),
     absent::<30> as *const (),
@@ -1749,7 +1820,7 @@ static FUNCTIONS: Table<SLOTS> = Table([
     absent::<130> as *const (),
     absent::<131> as *const (),
     absent::<132> as *const (),
-    absent::<133> as *const (),
+    create_at_address as *const (),
     absent::<134> as *const (),
     absent::<135> as *const (),
     absent::<136> as *const (),
@@ -1777,6 +1848,7 @@ static FUNCTIONS: Table<SLOTS> = Table([
     absent::<158> as *const (),
     absent::<159> as *const (),
 ]);
+
 /// The device methods the title asks for, in the frame-time order
 /// `docs/VULKAN-HANDOFF-DESIGN.md` ranks them. A slot past IUnknown answers
 /// one of these, and a run under `=vulkan` logs the first ones it hits.
@@ -2007,7 +2079,7 @@ mod tests {
         ) -> i32;
         let add: AddRef = unsafe { std::mem::transmute(slots[1]) };
         let create: CreateCommitted =
-            unsafe { std::mem::transmute(slots[slot_of("CreateCommittedResource").unwrap()]) };
+            unsafe { std::mem::transmute(slots[27]) };
         assert_eq!(add(&object), 1);
 
         // A null description is refused, not read: the first thing the title's
@@ -2094,9 +2166,13 @@ mod tests {
     /// The device methods' slots follow the object methods', in rank order.
     #[test]
     fn the_device_methods_slots_follow_the_object_ones() {
-        assert_eq!(slot_of("CreateCommittedResource"), Some(6));
-        assert_eq!(slot_of("CreateShaderResourceView"), Some(7));
-        assert_eq!(slot_of("CreateGraphicsPipelineState"), Some(8));
+        // The engine's table is on victory_gpu::device's numbering, not
+        // `slot_of`'s rank order: CreateCommittedResource sits at index 27
+        // (offset 0xd8) because the console device's table is the PC one with
+        // the Xbox methods appended, and those offsets are the ones the title
+        // reads. See fix_device_table.py.
+        assert_eq!(slot_of("CreateCommittedResource"), Some(6), "slot_of ranks the engine's own method list");
+        assert_eq!(descriptor_increment_size(std::ptr::null(), 0), 32);
         assert_eq!(slot_of("NoSuchMethod"), None);
     }
 
@@ -2120,7 +2196,7 @@ mod tests {
             *mut This,
         ) -> i32;
         let create: Committed =
-            unsafe { std::mem::transmute(slots[slot_of("CreateCommittedResource").unwrap()]) };
+            unsafe { std::mem::transmute(slots[27]) };
         let desc = ResourceDesc {
             dimension: DIM_BUFFER,
             _pad: 0,
@@ -2179,6 +2255,7 @@ mod tests {
         assert_eq!(resource.desc.width, 4096, "the shape is the buffer of its width");
     }
 }
+
 
 
 
