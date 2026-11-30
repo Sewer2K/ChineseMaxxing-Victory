@@ -510,6 +510,321 @@ extern "system" fn descriptor_increment_size(_this: *const Device, kind: u32) ->
     size
 }
 
+/// `CreateShaderResourceView`, the device's offset 0x90.
+///
+/// The sixteenth boot test named this slot, with five descriptor heaps made
+/// and their handles read back: the title is now binding resources to its
+/// descriptors. `victory_gpu::descriptor::create_srv` answers it by recording
+/// the view at the handle it is given, inside the heap the title placed the
+/// handle in, and the engine records it the same way - the descriptor is the
+/// title's own memory, so what this writes is a record of which resource and
+/// which view description it was, which the pipeline stage and the draws read.
+extern "system" fn create_shader_resource_view(
+    _this: *const Device,
+    resource: This,
+    desc: *const [u32; 10],
+    handle: u64,
+) {
+    let resource = resource as usize;
+    let words = unsafe { desc.as_ref() }.copied();
+    tracing::trace!(handle = format_args!("{handle:#x}"), resource, ?words, "shader resource view");
+    VIEWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(View::Shader {
+            handle,
+            resource,
+            words,
+        });
+}
+
+/// `GetResourceAllocationInfo`, the device's offset 0xc8.
+///
+/// The nineteenth boot test named this slot, with the descriptor views
+/// answered: the title asks how much room its descriptions take, which is
+/// what `victory_gpu::resource::allocation_info` answers by summing the
+/// bytes each description needs and saying what it has to be aligned to.
+/// The engine answers the same way, from the same translation of a
+/// description the `CreateCommittedResource` slot uses.
+///
+/// The answer is written where the title asks for it: `size` then
+/// `alignment`, sixteen bytes.
+#[repr(C)]
+struct AllocationInfo {
+    size: u64,
+    alignment: u64,
+}
+
+extern "system" fn allocation_info(
+    out: *mut AllocationInfo,
+    _this: *const Device,
+    _visible: u32,
+    count: u32,
+    descs: *const ResourceDesc,
+) -> *mut AllocationInfo {
+    if out.is_null() {
+        return out;
+    }
+    let descs = if descs.is_null() {
+        &[][..]
+    } else {
+        // SAFETY: the title passes `count` descriptions.
+        unsafe { std::slice::from_raw_parts(descs, count as usize) }
+    };
+    // The room the descriptions take together, as
+    // `victory_gpu::resource::place` works it out: each one is placed at the
+    // running total brought up to its own alignment, so the total carries the
+    // padding between them and the alignment is the largest of theirs.
+    let mut size = 0u64;
+    let mut alignment = 65536;
+    for desc in descs {
+        let resource = crate::resource::Resource {
+            dimension: desc.dimension,
+            width: desc.width,
+            height: desc.height,
+            depth: desc.depth_or_array_size,
+            mips: desc.mip_levels,
+            format: desc.format,
+            layout: desc.layout,
+            flags: desc.flags,
+        };
+        let Some(bytes) = crate::resource::texture_bytes(&resource) else {
+            tracing::warn!(dimension = desc.dimension, width = desc.width, "no size for this resource");
+            // The documented answer for a size the engine does not know.
+            unsafe {
+                *out = AllocationInfo {
+                    size: u64::MAX,
+                    alignment: 0,
+                };
+            }
+            return out;
+        };
+        // A buffer is 64 KiB aligned, a texture 4 KiB, as the console asks.
+        let one = if desc.dimension == crate::resource::DIM_BUFFER {
+            65536
+        } else {
+            4096
+        };
+        let offset = size.next_multiple_of(one);
+        size = offset + bytes;
+        alignment = alignment.max(one);
+    }
+    tracing::debug!(size, alignment, count, "resource allocation info");
+    unsafe {
+        *out = AllocationInfo { size, alignment };
+    }
+    out
+}
+
+/// `CreatePlacedShaderResourceView`, the device's offset 0x230: a shader
+/// resource view of memory the title placed itself.
+///
+/// The eighteenth boot test named this slot, with the descriptor views
+/// answered: the title is binding resources it placed at addresses of its
+/// own, which is the same thing `victory_gpu::descriptor::create_placed_srv`
+/// answers - the resource description and the view description are both the
+/// title's words, kept so a draw can find which descriptor a handle names.
+extern "system" fn create_placed_srv(
+    _this: *const Device,
+    resource: *const [u32; 14],
+    desc: *const [u32; 16],
+    handle: u64,
+) {
+    if let Some(resource) = unsafe { resource.as_ref() }.copied() {
+        if let Some(desc) = unsafe { desc.as_ref() }.copied() {
+            tracing::trace!(handle = format_args!("{handle:#x}"), ?resource, ?desc, "placed shader resource view");
+            VIEWS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(View::Placed {
+                    handle,
+                    resource,
+                    desc,
+                });
+        }
+    }
+}
+
+/// `CreatePlacedUnorderedAccessView`, the device's offset 0x238.
+extern "system" fn create_placed_uav(
+    _this: *const Device,
+    resource: *const [u32; 14],
+    desc: *const [u32; 16],
+    handle: u64,
+) {
+    if let Some(resource) = unsafe { resource.as_ref() }.copied() {
+        if let Some(desc) = unsafe { desc.as_ref() }.copied() {
+            tracing::trace!(handle = format_args!("{handle:#x}"), ?resource, ?desc, "placed unordered access view");
+            VIEWS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(View::Placed {
+                    handle,
+                    resource,
+                    desc,
+                });
+        }
+    }
+}
+
+/// `CreateRenderTargetView`, the device's offset 0xa0.
+///
+/// The twenty-first boot test named this slot, with the committed resources
+/// answered: the title is binding the colour targets it renders to.
+/// `victory_gpu::descriptor::create_rtv` answers it by recording the resource
+/// and the view's description at the handle the title gives, and the engine
+/// records it the same way - a null handle is nothing to record, and a null
+/// description is a view of the whole resource.
+extern "system" fn create_render_target_view(
+    _this: *const Device,
+    resource: This,
+    desc: *const [u32; 6],
+    handle: u64,
+) {
+    if handle == 0 {
+        return;
+    }
+    let described = unsafe { desc.as_ref() };
+    tracing::trace!(
+        handle = format_args!("{handle:#x}"),
+        resource = resource as usize,
+        described = described.is_some(),
+        "render target view"
+    );
+    VIEWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(View::Render {
+            handle,
+            resource: resource as usize,
+            described: described.is_some(),
+            desc: described.copied().unwrap_or_default(),
+        });
+}
+
+/// `CreateDepthStencilView`, the device's offset 0xa8: the same call as a
+/// render target view, with a tag written over the first word so the two are
+/// told apart.
+extern "system" fn create_depth_stencil_view(
+    _this: *const Device,
+    resource: This,
+    desc: *const [u32; 6],
+    handle: u64,
+) {
+    create_render_target_view(_this, resource, desc, handle);
+    if handle == 0 {
+        return;
+    }
+    // The tag the console writes over the record's first word, as
+    // `victory_gpu::descriptor::create_dsv` does.
+    let tag = u32::from_le_bytes(*b"vDSV");
+    // SAFETY: the handle is the title's own mapped memory, and the word is the
+    // record's tag.
+    unsafe { (handle as *mut u32).write_unaligned(tag) };
+    tracing::trace!(handle = format_args!("{handle:#x}"), "depth stencil view tagged");
+}
+
+/// `CreateConstantBufferView`, the device's offset 0x88.
+///
+/// The seventeenth boot test named this slot, with the shader resource views
+/// answered: the title is binding its uniform buffers now.
+/// `victory_gpu::descriptor::create_cbv` answers it by reading the buffer
+/// location (two words: low, high) and its size out of the description and
+/// recording the view at the handle it is given, which is what the engine
+/// does too - the address is the title's own, because the console is one
+/// memory, and a uniform buffer's address is a host address.
+extern "system" fn create_constant_buffer_view(_this: *const Device, desc: *const [u32; 4], handle: u64) {
+    if let Some([lo, hi, size, _]) = unsafe { desc.as_ref() }.copied() {
+        let address = u64::from(lo) | u64::from(hi) << 32;
+        tracing::trace!(
+            handle = format_args!("{handle:#x}"),
+            address = format_args!("{address:#x}"),
+            size,
+            "constant buffer view"
+        );
+        VIEWS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(View::Constant {
+                handle,
+                address,
+                size,
+            });
+    }
+}
+
+/// `CreateUnorderedAccessView`, the device's offset 0x98.
+extern "system" fn create_unordered_access_view(
+    _this: *const Device,
+    resource: This,
+    counter: This,
+    desc: *const [u32; 10],
+    handle: u64,
+) {
+    let resource = resource as usize;
+    let counter = counter as usize;
+    let words = unsafe { desc.as_ref() }.copied();
+    tracing::trace!(handle = format_args!("{handle:#x}"), resource, counter, "unordered access view");
+    VIEWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(View::Unordered {
+            handle,
+            resource,
+            counter,
+            words,
+        });
+}
+
+/// A view the title bound to a descriptor, kept so the pipeline stage and the
+/// draws read which resource and which view description it was.
+#[derive(Clone, Copy, Debug)]
+enum View {
+    /// A uniform buffer: the address the title gave, and its size.
+    Constant {
+        handle: u64,
+        address: u64,
+        size: u32,
+    },
+    Shader {
+        handle: u64,
+        resource: usize,
+        words: Option<[u32; 10]>,
+    },
+    Unordered {
+        handle: u64,
+        resource: usize,
+        counter: usize,
+        words: Option<[u32; 10]>,
+    },
+    /// A view of memory the title placed itself: its resource description and
+    /// its view description, both the title's own words.
+    Placed {
+        handle: u64,
+        resource: [u32; 14],
+        desc: [u32; 16],
+    },
+    /// A render target: the resource, whether its description was given, and
+    /// the description itself.
+    Render {
+        handle: u64,
+        resource: usize,
+        described: bool,
+        desc: [u32; 6],
+    },
+    /// A depth-stencil target, the same shape as a render target.
+    Depth {
+        handle: u64,
+        resource: usize,
+        described: bool,
+        desc: [u32; 6],
+    },
+}
+
+/// Every view the title has bound, in order, so a draw can find the one a
+/// descriptor handle names.
+static VIEWS: std::sync::Mutex<Vec<View>> = std::sync::Mutex::new(Vec::new());
+
 extern "system" fn create_descriptor_heap(
     this: *const Device,
     desc_ptr: *const HeapDesc,
@@ -1602,6 +1917,30 @@ extern "system" fn create_committed_resource(
     S_OK
 }
 
+/// `CreateCommittedResource3`, the device's offset 0x3f8: the console's
+/// committed-resource call with DCC options after the protected session.
+///
+/// The twentieth boot test named this slot. `victory_gpu::resource::
+/// create_committed3` answers it by delegating to the plain
+/// committed-resource call and dropping the extra arguments, and the engine
+/// does the same - the console's DCC options are the AMD upscaler's, and the
+/// engine's resources are built the same either way.
+extern "system" fn create_committed3(
+    this: *const Device,
+    heap: *const u8,
+    heap_flags: u32,
+    desc: *const ResourceDesc,
+    layout: u32,
+    clear: *const c_void,
+    _protected: This,
+    _castable_count: u32,
+    _castable: *const u32,
+    _iid: *const [u8; 16],
+    out: *mut This,
+) -> i32 {
+    create_committed_resource(this, heap, heap_flags, desc, layout, clear, _iid, out)
+}
+
 /// The engine's resource: the shape the title asked for, and the Vulkan
 /// object that carries it.
 ///
@@ -1861,15 +2200,15 @@ static FUNCTIONS: Table<SLOTS> = Table([
     create_descriptor_heap as *const (),
     descriptor_increment_size as *const (),
     absent::<16> as *const (),
-    absent::<17> as *const (),
-    absent::<18> as *const (),
-    absent::<19> as *const (),
-    absent::<20> as *const (),
-    absent::<21> as *const (),
+    create_constant_buffer_view as *const (),
+    create_shader_resource_view as *const (),
+    create_unordered_access_view as *const (),
+    create_render_target_view as *const (),
+    create_depth_stencil_view as *const (),
     absent::<22> as *const (),
     absent::<23> as *const (),
     absent::<24> as *const (),
-    absent::<25> as *const (),
+    allocation_info as *const (),
     custom_heap_properties as *const (),
     create_committed_resource as *const (),
     absent::<28> as *const (),
@@ -1914,8 +2253,8 @@ static FUNCTIONS: Table<SLOTS> = Table([
     absent::<67> as *const (),
     absent::<68> as *const (),
     absent::<69> as *const (),
-    absent::<70> as *const (),
-    absent::<71> as *const (),
+    create_placed_srv as *const (),
+    create_placed_uav as *const (),
     absent::<72> as *const (),
     create_list_x as *const (),
     absent::<74> as *const (),
@@ -1971,7 +2310,7 @@ static FUNCTIONS: Table<SLOTS> = Table([
     absent::<124> as *const (),
     absent::<125> as *const (),
     absent::<126> as *const (),
-    absent::<127> as *const (),
+    create_committed3 as *const (),
     absent::<128> as *const (),
     absent::<129> as *const (),
     absent::<130> as *const (),
@@ -2412,6 +2751,15 @@ mod tests {
         assert_eq!(resource.desc.width, 4096, "the shape is the buffer of its width");
     }
 }
+
+
+
+
+
+
+
+
+
 
 
 
