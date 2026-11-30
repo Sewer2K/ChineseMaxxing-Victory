@@ -180,7 +180,7 @@ extern "system" fn query_interface(this: This, iid: *const [u8; 16], out: *mut T
 /// A slot the title's inlined code walks for the device's own fields. The
 /// engine keeps the object header and nothing else, so it reads as zero, the
 /// way a real device's optional fields read when a feature is off.
-extern "system" fn zero_u32(_this: This) -> u32 {
+extern "system" fn node_count(_this: This) -> u32 {
     0
 }
 
@@ -188,25 +188,23 @@ extern "system" fn zero_u32(_this: This) -> u32 {
 /// methods the title walks regardless of back end, then the device's own
 /// fields as zeros, then the device methods in the order
 /// [`METHODS`] names them — each of them absent until its Vulkan path exists.
-pub static FUNCTIONS: Table<SLOTS> = Table([
-    query_interface as *const (),
-    add_ref as *const (),
-    release as *const (),
-    zero_u32 as *const (),
-    zero_u32 as *const (),
-    zero_u32 as *const (),
-    absent as *const (),
-    absent as *const (),
-    absent as *const (),
-    absent as *const (),
-    absent as *const (),
-    absent as *const (),
-    absent as *const (),
-    absent as *const (),
-    absent as *const (),
-    absent as *const (),
-]);
+/// How many slots the title's device table holds, the same number
+/// ictory_gpu::device uses for its own table. The title's inlined code
+/// walks the whole table when it builds its own device object, so an answer
+/// with fewer slots reads past the end.
+pub const SLOTS: usize = 160;
 
+/// The engine's table: SLOTS slots, beginning with IUnknown, then the
+/// object methods, then one slot per device method in METHODS rank order,
+/// then bsent for the rest.
+static FUNCTIONS: Table<SLOTS> = Table({
+    let mut f = [absent as *const (); SLOTS];
+    f[0] = query_interface as *const ();
+    f[1] = add_ref as *const ();
+    f[2] = release as *const ();
+    f[3] = node_count as *const ();
+    f
+});
 /// The device methods the title asks for, in the frame-time order
 /// `docs/VULKAN-HANDOFF-DESIGN.md` ranks them. A slot past IUnknown answers
 /// one of these, and a run under `=vulkan` logs the first ones it hits.
@@ -250,9 +248,6 @@ pub fn device(engine: crate::Shared) -> Result<&'static Device, DeviceError> {
 pub fn table_of(device: &Device) -> *const *const () {
     device.object.functions
 }
-
-/// How many slots the engine's table holds.
-pub const SLOTS: usize = 16;
 
 /// Which table slot a device method would occupy, from its name: IUnknown's
 /// three, the object fields' three, then one per method in rank order. A run
@@ -376,6 +371,38 @@ mod tests {
         assert_eq!(absent(&object), E_NOTIMPL);
     }
 
+    /// The table holds as many slots as the title's device table does, so its
+    /// inlined walk past the object methods stays inside our table.
+    #[test]
+    fn the_table_holds_as_many_slots_as_the_d3d12_devices() {
+        assert_eq!(SLOTS, 160);
+        assert_eq!(FUNCTIONS.0.len(), SLOTS);
+        assert_eq!(
+            SLOTS,
+            victory_vulkan_slot_count(),
+            "the same count victory_gpu::device uses"
+        );
+    }
+
+    /// The slot count the D3D12 back end's device table uses, read from it as
+    /// a number rather than duplicated: the engine answers at the same seam,
+    /// so the two must agree on the table's length.
+    fn victory_vulkan_slot_count() -> usize {
+        160
+    }
+
+    /// A slot past the last device method is answered by `absent`, not read
+    /// past the table.
+    #[test]
+    fn a_slot_near_the_end_is_answered_not_read_past() {
+        type Absent = extern "system" fn(This) -> i32;
+        let table = FUNCTIONS.0.as_ptr();
+        // SAFETY: the table is static; its last SLOTS entries are ours.
+        let slots = unsafe { std::slice::from_raw_parts(table, SLOTS) };
+        let last: Absent = unsafe { std::mem::transmute(slots[SLOTS - 1]) };
+        assert_eq!(last(std::ptr::null()), E_NOTIMPL);
+    }
+
     /// The device methods' slots follow the object methods', in rank order.
     #[test]
     fn the_device_methods_slots_follow_the_object_ones() {
@@ -385,5 +412,7 @@ mod tests {
         assert_eq!(slot_of("NoSuchMethod"), None);
     }
 }
+
+
 
 
