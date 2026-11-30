@@ -15,6 +15,7 @@
 //! the title asks for and in what order, so the translation order is measured
 //! rather than guessed.
 
+use std::ffi::c_void;
 use thiserror::Error;
 
 /// The reference counts and slots the engine's own objects use, in the order
@@ -184,6 +185,93 @@ extern "system" fn node_count(_this: This) -> u32 {
     0
 }
 
+/// The D3D12 resource description's layout, read straight from the title's
+/// bytes: `dimension`, `alignment`, `width`, `height`, ...
+///
+/// `victory_gpu::resource::ResourceDesc` asserts these offsets, so reading
+/// them here is not a guess.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ResourceDesc {
+    dimension: u32,
+    _pad: u32,
+    alignment: u64,
+    width: u64,
+    height: u32,
+    depth_or_array_size: u16,
+    mip_levels: u16,
+    format: u32,
+    _sample: u32,
+    _quality: u32,
+    layout: u32,
+    flags: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<ResourceDesc>() == 56);
+
+impl ResourceDesc {
+    fn as_shape(&self) -> Option<crate::resource::Shape> {
+        crate::resource::shape(&crate::resource::Resource {
+            dimension: self.dimension,
+            width: self.width,
+            height: self.height,
+            depth: self.depth_or_array_size,
+            mips: self.mip_levels,
+            format: self.format,
+            layout: self.layout,
+            flags: self.flags,
+        })
+    }
+}
+
+/// `CreateCommittedResource`, the first device method the title calls after
+/// the device exists. The D3D12 back end answers it at slot 0xd8; the engine
+/// answers it here, translating the description into the engine's shape so
+/// the call after it can build the resource.
+///
+/// The resource itself is left for the next stage: what this does now is
+/// prove the slot is answered with the translation the title needs, and log
+/// what was asked for so the next stage's order is measured.
+extern "system" fn create_committed_resource(
+    this: *const Device,
+    _heap: *const u8,
+    _heap_flags: u32,
+    desc: *const ResourceDesc,
+    _state: u32,
+    _clear: *const c_void,
+    _iid: *const [u8; 16],
+    out: *mut This,
+) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let Some(&desc) = (unsafe { desc.as_ref() }) else {
+        return E_INVALIDARG;
+    };
+    let Some(shape) = desc.as_shape() else {
+        tracing::warn!(
+            dimension = desc.dimension,
+            width = desc.width,
+            height = desc.height,
+            "CreateCommittedResource: a shape the engine cannot build yet"
+        );
+        return E_NOTIMPL;
+    };
+    // The engine's device: the shape it built is kept beside it, so the
+    // method after this can build the resource without reading the title's
+    // description again.
+    let _ = this;
+    tracing::debug!(?shape, "CreateCommittedResource");
+    SHAPES.lock().unwrap_or_else(|e| e.into_inner()).push(shape);
+    unsafe { *out = std::ptr::null() };
+    S_OK
+}
+
+/// What the engine has been asked to build, kept so the stage after this
+/// can see it, and so a test can prove the translation.
+static SHAPES: std::sync::Mutex<Vec<crate::resource::Shape>> =
+    std::sync::Mutex::new(Vec::new());
+
 /// The engine's device table. Slots begin as IUnknown, then the object
 /// methods the title walks regardless of back end, then the device's own
 /// fields as zeros, then the device methods in the order
@@ -192,6 +280,7 @@ extern "system" fn node_count(_this: This) -> u32 {
 /// ictory_gpu::device uses for its own table. The title's inlined code
 /// walks the whole table when it builds its own device object, so an answer
 /// with fewer slots reads past the end.
+pub const E_INVALIDARG: i32 = 0x8007_0057_u32 as i32;
 pub const SLOTS: usize = 160;
 
 /// The engine's table: SLOTS slots, beginning with IUnknown, then the
@@ -203,6 +292,7 @@ static FUNCTIONS: Table<SLOTS> = Table({
     f[1] = add_ref as *const ();
     f[2] = release as *const ();
     f[3] = node_count as *const ();
+    f[slot_of("CreateCommittedResource").unwrap()] = create_committed_resource as *const ();
     f
 });
 /// The device methods the title asks for, in the frame-time order
@@ -252,13 +342,24 @@ pub fn table_of(device: &Device) -> *const *const () {
 /// Which table slot a device method would occupy, from its name: IUnknown's
 /// three, the object fields' three, then one per method in rank order. A run
 /// that logs an offset can be read back through this.
-pub fn slot_of(method: &str) -> Option<usize> {
-    METHODS.iter().position(|m| *m == method).map(|i| i + 6)
+pub const fn slot_of(method: &str) -> Option<usize> {
+    let mut at = None;
+    let mut index = 0;
+    while index < METHODS.len() {
+        if METHODS[index].eq_ignore_ascii_case(method) {
+            at = Some(index + 6);
+            break;
+        }
+        index += 1;
+    }
+    at
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::c_void;
+    use crate::resource::DIM_BUFFER;
 
     /// The engine answers the device interface, and nothing else.
     #[test]
@@ -363,12 +464,68 @@ mod tests {
         // SAFETY: the table is static; its first SLOTS entries are ours.
         let slots = unsafe { std::slice::from_raw_parts(table, SLOTS) };
         type AddRef = extern "system" fn(This) -> u32;
-        type Absent = extern "system" fn(This) -> i32;
+        type CreateCommitted = extern "system" fn(
+            *const Device,
+            *const u8,
+            u32,
+            *const u8,
+            u32,
+            *const c_void,
+            *const [u8; 16],
+            *mut This,
+        ) -> i32;
         let add: AddRef = unsafe { std::mem::transmute(slots[1]) };
-        let absent: Absent =
+        let create: CreateCommitted =
             unsafe { std::mem::transmute(slots[slot_of("CreateCommittedResource").unwrap()]) };
         assert_eq!(add(&object), 1);
-        assert_eq!(absent(&object), E_NOTIMPL);
+
+        // A null description is refused, not read: the first thing the title's
+        // own call can check, and the contract this slot has.
+        let mut out: This = std::ptr::null();
+        assert_eq!(
+            create(
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                &mut out,
+            ),
+            E_INVALIDARG,
+            "a null description is refused"
+        );
+
+        // A buffer description is translated and the call answers, with the
+        // shape kept beside the device so the next stage can build it.
+        let desc = ResourceDesc {
+            dimension: DIM_BUFFER,
+            _pad: 0,
+            alignment: 0,
+            width: 4096,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 0,
+            _sample: 0,
+            _quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        let hr = create(
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            &raw const desc as *const u8,
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+            &mut out,
+        );
+        assert_eq!(hr, S_OK, "a buffer description is translated");
+        let shapes = SHAPES.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(shapes.iter().any(|s| *s == crate::resource::Shape::Buffer(4096)));
     }
 
     /// The table holds as many slots as the title's device table does, so its
@@ -412,6 +569,14 @@ mod tests {
         assert_eq!(slot_of("NoSuchMethod"), None);
     }
 }
+
+
+
+
+
+
+
+
 
 
 

@@ -23,6 +23,7 @@ pub mod instance;
 pub mod memory;
 pub mod pipeline;
 pub mod render;
+pub mod resource;
 pub mod surface;
 pub mod swapchain;
 
@@ -138,6 +139,7 @@ mod tests {
         assert!(engine.queue_family().count >= 1);
     }
 }
+
 
 
 
