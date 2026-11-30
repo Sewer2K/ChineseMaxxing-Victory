@@ -184,7 +184,7 @@ static HEAP_FUNCTIONS: Table<24> = Table([
     allocator_absent::<6> as *const (),
     allocator_absent::<7> as *const (),
     allocator_absent::<8> as *const (),
-    allocator_absent::<9> as *const (),
+    allocator_ignore as *const (),
     allocator_absent::<10> as *const (),
     allocator_absent::<11> as *const (),
     allocator_absent::<12> as *const (),
@@ -410,6 +410,7 @@ extern "system" fn create_at_address(
     _iid: *const [u8; 16],
     out: *mut This,
 ) -> i32 {
+    eprintln!("victory-vulkan: create_at_address this={this:?} address={address:#x} desc={desc:?} out={out:?}");
     if out.is_null() {
         return E_POINTER;
     }
@@ -422,7 +423,12 @@ extern "system" fn create_at_address(
     let Some(shape) = desc.as_shape() else {
         return E_NOTIMPL;
     };
-    let engine = (!this.is_null()).then(|| unsafe { (*this).engine.clone() });
+    // `this` is not read: the address the title gives is its own, so no
+    // memory of the engine's is taken and nothing of the device's is needed.
+    // Reading it was a bug on this path - the title reaches this slot with a
+    // device pointer whose first field is a table in read-only memory, and the
+    // engine's own field sits past the 88 bytes the title's inlined code reads.
+    let _ = this;
     let bytes = desc.as_shape_bytes();
     tracing::debug!(
         address = format_args!("{address:#x}"),
@@ -439,7 +445,7 @@ extern "system" fn create_at_address(
         address,
         body: Body::None,
     };
-    let _ = (engine, shape, bytes);
+    let _ = (shape, bytes);
     let resource = Box::into_raw(Box::new(resource));
     unsafe { *out = resource.cast::<Object>() };
     S_OK
@@ -811,7 +817,7 @@ static ALLOCATOR_FUNCTIONS: Table<24> = Table([
     allocator_absent::<6> as *const (),
     allocator_absent::<7> as *const (),
     allocator_absent::<8> as *const (),
-    allocator_absent::<9> as *const (),
+    allocator_ignore as *const (),
     allocator_absent::<10> as *const (),
     allocator_absent::<11> as *const (),
     allocator_absent::<12> as *const (),
@@ -1059,6 +1065,19 @@ fn allocator_absent<const N: usize>(_this: *const Object) -> i32 {
         eprintln!("victory-vulkan: allocator slot {N:#x} answers E_NOTIMPL");
     }
     E_NOTIMPL
+}
+
+/// The allocator's allocation callback, at its offset 0x48.
+///
+/// The thirteenth boot test named this slot: with `create_at_address`
+/// answered, `victory-vulkan: allocator slot 0x9 answers E_NOTIMPL` preceded
+/// a new guard, and `victory_gpu::object::ignore` answers a callback it has
+/// no use for with a success. The engine answers it the same way: the
+/// arguments are whatever the title's middleware passes, and nothing is
+/// built on the engine's memory here, so it succeeds and reads none of them.
+extern "system" fn allocator_ignore(_allocator: *const Object) -> i32 {
+    tracing::trace!("allocation callback: nothing is built on the engine's memory");
+    S_OK
 }
 
 /// The device that made the object, the child method every console object
@@ -1426,6 +1445,7 @@ extern "system" fn create_committed_resource(
     // The engine's device, which owns the resource that is built from it.
     // A null `this` has no engine, and the description still says whether the
     // shape is one the engine can build: that is the contract this slot has.
+    eprintln!("victory-vulkan: CreateCommittedResource this={this:?} dim={} w={} h={}", desc.dimension, desc.width, desc.height);
     let engine = (!this.is_null()).then(|| unsafe { (*this).engine.clone() });
     let bytes = desc.as_shape_bytes();
     tracing::debug!(?shape, ?bytes, "CreateCommittedResource");
@@ -2255,6 +2275,10 @@ mod tests {
         assert_eq!(resource.desc.width, 4096, "the shape is the buffer of its width");
     }
 }
+
+
+
+
 
 
 
