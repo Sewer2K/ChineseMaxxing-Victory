@@ -143,7 +143,175 @@ pub fn answers(iid: &[u8; 16]) -> bool {
 
 /// A table slot with no Vulkan path yet: log it once, and fail the way the
 /// title's own layers fail an unwritten method.
-extern "system" fn absent(_this: This) -> i32 {
+/// The command queue the title creates on the device, and the answer slot 0x8.
+///
+/// The second instrumented boot test named this slot: with
+/// `GetCustomHeapProperties` answered, `victory-vulkan: device slot 0x8 answers
+/// E_NOTIMPL` preceded the guard, and `victory_gpu::device` builds its table
+/// with `f[8] = queue::create` at 0x40.
+///
+/// The queue is a console object like the device is: a header the title reads
+/// as COM, a table that begins with IUnknown, and a kind. What it can do yet is
+/// answer; the slots it does not answer log their offsets, so the next method
+/// the title needs is measured rather than guessed.
+pub struct Queue {
+    object: Object,
+    kind: u32,
+}
+
+/// The queue's table: IUnknown, then the slots the title walks next.
+static QUEUE_FUNCTIONS: Table<24> = Table([
+    queue_query as *const (),
+    queue_add_ref as *const (),
+    queue_release as *const (),
+    queue_absent::<3> as *const (),
+    queue_absent::<4> as *const (),
+    queue_absent::<5> as *const (),
+    queue_absent::<6> as *const (),
+    queue_absent::<7> as *const (),
+    queue_absent::<8> as *const (),
+    queue_absent::<9> as *const (),
+    queue_absent::<10> as *const (),
+    queue_absent::<11> as *const (),
+    queue_absent::<12> as *const (),
+    queue_absent::<13> as *const (),
+    queue_absent::<14> as *const (),
+    queue_absent::<15> as *const (),
+    queue_absent::<16> as *const (),
+    queue_absent::<17> as *const (),
+    queue_absent::<18> as *const (),
+    queue_absent::<19> as *const (),
+    queue_absent::<20> as *const (),
+    queue_absent::<21> as *const (),
+    queue_absent::<22> as *const (),
+    queue_absent::<23> as *const (),
+]);
+
+extern "system" fn queue_query(_this: *const Object, _iid: *const [u8; 16], out: *mut *const Object) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    unsafe { *out = std::ptr::null() };
+    E_NOINTERFACE
+}
+
+extern "system" fn queue_add_ref(this: *const Object) -> u32 {
+    unsafe { &*this }.refs.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
+extern "system" fn queue_release(this: *const Object) -> u32 {
+    unsafe { &*this }.refs.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) - 1
+}
+
+fn queue_absent<const N: usize>(_this: *const Object) -> i32 {
+    static SAID: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if SAID.set(true).is_ok() {
+        eprintln!("victory-vulkan: queue slot {N:#x} answers E_NOTIMPL");
+    }
+    E_NOTIMPL
+}
+
+/// `CreateCommandQueue`, at the device's offset 0x40, the slot the second
+/// instrumented boot test named.
+extern "system" fn create_command_queue(
+    _this: *const Device,
+    desc: *const QueueDesc,
+    _iid: *const [u8; 16],
+    out: *mut This,
+) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let Some(&desc) = (unsafe { desc.as_ref() }) else {
+        return E_INVALIDARG;
+    };
+    tracing::debug!(kind = desc.kind, "CreateCommandQueue");
+    // One queue per call, kept alive by the title's own reference counting.
+    let queue = Box::into_raw(Box::new(Queue {
+        object: Object::new(&QUEUE_FUNCTIONS),
+        kind: desc.kind,
+    }));
+    unsafe { *out = queue.cast::<Object>() };
+    S_OK
+}
+
+/// What the title's queue description gives: the kind, its priority, flags
+/// and the nodes it is visible from.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct QueueDesc {
+    kind: u32,
+    priority: i32,
+    flags: u32,
+    nodes: u32,
+}
+
+/// `GetCustomHeapProperties`, the first device method the title's init calls.
+///
+/// The first boot test under `=vulkan` measured exactly this offset:
+/// `victory-vulkan: device slot 0x1a answers E_NOTIMPL` preceded the
+/// 0x80000003 guard, and no other slot was hit. `victory_gpu::resource`
+/// answers it at the same offset with the console's own answer, which is what
+/// the title's guard is waiting for.
+///
+/// The heap properties the console gives, in the layout
+/// `victory_gpu::resource` asserts (20 bytes): the kind, how CPU-mapped the
+/// pages are, which pool, and the nodes it is visible from.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct HeapProperties {
+    kind: u32,
+    cpu_pages: u32,
+    pool: u32,
+    creation_nodes: u32,
+    visible_nodes: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<HeapProperties>() == 20);
+
+extern "system" fn custom_heap_properties(
+    out: *mut HeapProperties,
+    _this: This,
+    nodes: u32,
+    kind: u32,
+) -> *mut HeapProperties {
+    const CUSTOM: u32 = 4;
+    const NOT_AVAILABLE: u32 = 1;
+    const WRITE_BACK: u32 = 3;
+    const L0: u32 = 1;
+    let nodes = nodes.max(1);
+    let cpu_pages = match kind {
+        1 => NOT_AVAILABLE,
+        2 | 3 => WRITE_BACK,
+        _ => 0,
+    };
+    let properties = HeapProperties {
+        kind: CUSTOM,
+        cpu_pages,
+        pool: if cpu_pages == 0 { 0 } else { L0 },
+        creation_nodes: nodes,
+        visible_nodes: nodes,
+    };
+    // SAFETY: the title passes room for the result (null is tolerated).
+    if let Some(out) = unsafe { out.as_mut() } {
+        *out = properties;
+    }
+    out
+}
+
+/// A table slot with no Vulkan path yet: log the offset once, and fail the way
+/// the title's own layers fail an unwritten method.
+///
+/// The const parameter gives each slot its own offset, so a run under
+/// `=vulkan` says exactly which method the title asked for and in what order.
+/// `victory_gpu::device` builds its table the same way, with
+/// `unknown_pipeline::<N>`. `victory_gpu::object::missing_table` does the same
+/// for the object's.
+fn absent<const N: usize>(_this: This) -> i32 {
+    static SAID: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if SAID.set(true).is_ok() {
+        eprintln!("victory-vulkan: device slot {N:#x} answers E_NOTIMPL");
+    }
     E_NOTIMPL
 }
 
@@ -286,15 +454,168 @@ pub const SLOTS: usize = 160;
 /// The engine's table: SLOTS slots, beginning with IUnknown, then the
 /// object methods, then one slot per device method in METHODS rank order,
 /// then bsent for the rest.
-static FUNCTIONS: Table<SLOTS> = Table({
-    let mut f = [absent as *const (); SLOTS];
-    f[0] = query_interface as *const ();
-    f[1] = add_ref as *const ();
-    f[2] = release as *const ();
-    f[3] = node_count as *const ();
-    f[slot_of("CreateCommittedResource").unwrap()] = create_committed_resource as *const ();
-    f
-});
+static FUNCTIONS: Table<SLOTS> = Table([
+    query_interface as *const (),
+    add_ref as *const (),
+    release as *const (),
+    node_count as *const (),
+    absent::<4> as *const (),
+    absent::<5> as *const (),
+    create_committed_resource as *const (),
+    absent::<7> as *const (),
+    create_command_queue as *const (),
+    absent::<9> as *const (),
+    absent::<10> as *const (),
+    absent::<11> as *const (),
+    absent::<12> as *const (),
+    absent::<13> as *const (),
+    absent::<14> as *const (),
+    absent::<15> as *const (),
+    absent::<16> as *const (),
+    absent::<17> as *const (),
+    absent::<18> as *const (),
+    absent::<19> as *const (),
+    absent::<20> as *const (),
+    absent::<21> as *const (),
+    absent::<22> as *const (),
+    absent::<23> as *const (),
+    absent::<24> as *const (),
+    absent::<25> as *const (),
+    custom_heap_properties as *const (),
+    absent::<27> as *const (),
+    absent::<28> as *const (),
+    absent::<29> as *const (),
+    absent::<30> as *const (),
+    absent::<31> as *const (),
+    absent::<32> as *const (),
+    absent::<33> as *const (),
+    absent::<34> as *const (),
+    absent::<35> as *const (),
+    absent::<36> as *const (),
+    absent::<37> as *const (),
+    absent::<38> as *const (),
+    absent::<39> as *const (),
+    absent::<40> as *const (),
+    absent::<41> as *const (),
+    absent::<42> as *const (),
+    absent::<43> as *const (),
+    absent::<44> as *const (),
+    absent::<45> as *const (),
+    absent::<46> as *const (),
+    absent::<47> as *const (),
+    absent::<48> as *const (),
+    absent::<49> as *const (),
+    absent::<50> as *const (),
+    absent::<51> as *const (),
+    absent::<52> as *const (),
+    absent::<53> as *const (),
+    absent::<54> as *const (),
+    absent::<55> as *const (),
+    absent::<56> as *const (),
+    absent::<57> as *const (),
+    absent::<58> as *const (),
+    absent::<59> as *const (),
+    absent::<60> as *const (),
+    absent::<61> as *const (),
+    absent::<62> as *const (),
+    absent::<63> as *const (),
+    absent::<64> as *const (),
+    absent::<65> as *const (),
+    absent::<66> as *const (),
+    absent::<67> as *const (),
+    absent::<68> as *const (),
+    absent::<69> as *const (),
+    absent::<70> as *const (),
+    absent::<71> as *const (),
+    absent::<72> as *const (),
+    absent::<73> as *const (),
+    absent::<74> as *const (),
+    absent::<75> as *const (),
+    absent::<76> as *const (),
+    absent::<77> as *const (),
+    absent::<78> as *const (),
+    absent::<79> as *const (),
+    absent::<80> as *const (),
+    absent::<81> as *const (),
+    absent::<82> as *const (),
+    absent::<83> as *const (),
+    absent::<84> as *const (),
+    absent::<85> as *const (),
+    absent::<86> as *const (),
+    absent::<87> as *const (),
+    absent::<88> as *const (),
+    absent::<89> as *const (),
+    absent::<90> as *const (),
+    absent::<91> as *const (),
+    absent::<92> as *const (),
+    absent::<93> as *const (),
+    absent::<94> as *const (),
+    absent::<95> as *const (),
+    absent::<96> as *const (),
+    absent::<97> as *const (),
+    absent::<98> as *const (),
+    absent::<99> as *const (),
+    absent::<100> as *const (),
+    absent::<101> as *const (),
+    absent::<102> as *const (),
+    absent::<103> as *const (),
+    absent::<104> as *const (),
+    absent::<105> as *const (),
+    absent::<106> as *const (),
+    absent::<107> as *const (),
+    absent::<108> as *const (),
+    absent::<109> as *const (),
+    absent::<110> as *const (),
+    absent::<111> as *const (),
+    absent::<112> as *const (),
+    absent::<113> as *const (),
+    absent::<114> as *const (),
+    absent::<115> as *const (),
+    absent::<116> as *const (),
+    absent::<117> as *const (),
+    absent::<118> as *const (),
+    absent::<119> as *const (),
+    absent::<120> as *const (),
+    absent::<121> as *const (),
+    absent::<122> as *const (),
+    absent::<123> as *const (),
+    absent::<124> as *const (),
+    absent::<125> as *const (),
+    absent::<126> as *const (),
+    absent::<127> as *const (),
+    absent::<128> as *const (),
+    absent::<129> as *const (),
+    absent::<130> as *const (),
+    absent::<131> as *const (),
+    absent::<132> as *const (),
+    absent::<133> as *const (),
+    absent::<134> as *const (),
+    absent::<135> as *const (),
+    absent::<136> as *const (),
+    absent::<137> as *const (),
+    absent::<138> as *const (),
+    absent::<139> as *const (),
+    absent::<140> as *const (),
+    absent::<141> as *const (),
+    absent::<142> as *const (),
+    absent::<143> as *const (),
+    absent::<144> as *const (),
+    absent::<145> as *const (),
+    absent::<146> as *const (),
+    absent::<147> as *const (),
+    absent::<148> as *const (),
+    absent::<149> as *const (),
+    absent::<150> as *const (),
+    absent::<151> as *const (),
+    absent::<152> as *const (),
+    absent::<153> as *const (),
+    absent::<154> as *const (),
+    absent::<155> as *const (),
+    absent::<156> as *const (),
+    absent::<157> as *const (),
+    absent::<158> as *const (),
+    absent::<159> as *const (),
+]);
 /// The device methods the title asks for, in the frame-time order
 /// `docs/VULKAN-HANDOFF-DESIGN.md` ranks them. A slot past IUnknown answers
 /// one of these, and a run under `=vulkan` logs the first ones it hits.
@@ -426,7 +747,7 @@ mod tests {
     /// crash, so a run can log what it hit.
     #[test]
     fn an_absent_slot_fails_rather_than_crashing() {
-        assert_eq!(absent(std::ptr::null()), E_NOTIMPL);
+        assert_eq!(absent::<4>(std::ptr::null()), E_NOTIMPL);
     }
 
     /// Reference counting works on the header the table points at.
@@ -569,6 +890,14 @@ mod tests {
         assert_eq!(slot_of("NoSuchMethod"), None);
     }
 }
+
+
+
+
+
+
+
+
 
 
 
