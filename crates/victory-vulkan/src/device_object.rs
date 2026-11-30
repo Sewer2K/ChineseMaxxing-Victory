@@ -776,6 +776,231 @@ extern "system" fn create_unordered_access_view(
         });
 }
 
+/// A shader container a title passed: where its bytes are and how many.
+#[derive(Clone, Copy, Debug)]
+struct Bytecode {
+    code: *const u8,
+    size: usize,
+}
+
+/// What the title's graphics pipeline description gives: the root signature
+/// and the bytecode of each of the five stages (vertex, pixel, domain, hull,
+/// geometry).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GraphicsHead {
+    root: This,
+    stages: [Bytecode; 5],
+}
+
+/// The stages a graphics pipeline has, in the order the description names
+/// them, which is the order `victory_gpu::pipeline::GRAPHICS_STAGES` uses.
+const GRAPHICS_STAGES: [&str; 5] = ["vertex", "pixel", "domain", "hull", "geometry"];
+
+/// What the title's compute pipeline description gives: the root signature
+/// and the compute stage's bytecode.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ComputeHead {
+    root: This,
+    stage: Bytecode,
+}
+
+/// The engine's pipeline state object: the stages the title gave, and what
+/// becomes of each of them.
+///
+/// The title reads the object's first field as its table and holds a
+/// reference count on it, so the header is [`Object`]. The stages are kept
+/// beside it, so a command list can find the shader it is about to bind.
+#[repr(C)]
+pub struct Pipeline {
+    object: Object,
+    /// The device that made the pipeline, for the title's `GetDevice` on it.
+    device: *const Object,
+    /// The stages that were given, in the description's order.
+    stages: [Option<Stage>; 5],
+}
+
+/// A stage that was given: its name, and the bytes it was given as.
+#[derive(Clone, Debug)]
+struct Stage {
+    name: &'static str,
+    /// The bytes as the title passed them.
+    container: Vec<u8>,
+}
+
+/// Copy a stage's bytes out of the title's description.
+///
+/// A null pointer or a zero size is a stage the title did not give, which is
+/// normal: a graphics pipeline need not have all five.
+fn copy_stage(code: *const u8, size: usize) -> Option<Vec<u8>> {
+    if code.is_null() || size == 0 {
+        return None;
+    }
+    // SAFETY: the title passes `size` bytes of its own container.
+    let bytes = unsafe { std::slice::from_raw_parts(code, size) };
+    Some(bytes.to_vec())
+}
+
+/// The pipeline's table: IUnknown, then the device child at 0x38, then the
+/// rest absent until its Vulkan path exists.
+static PIPELINE_FUNCTIONS: Table<16> = Table([
+    pipeline_query as *const (),
+    pipeline_add_ref as *const (),
+    pipeline_release as *const (),
+    pipeline_absent::<3> as *const (),
+    pipeline_absent::<4> as *const (),
+    pipeline_absent::<5> as *const (),
+    pipeline_absent::<6> as *const (),
+    pipeline_parent_device as *const (),
+    pipeline_absent::<8> as *const (),
+    pipeline_absent::<9> as *const (),
+    pipeline_absent::<10> as *const (),
+    pipeline_absent::<11> as *const (),
+    pipeline_absent::<12> as *const (),
+    pipeline_absent::<13> as *const (),
+    pipeline_absent::<14> as *const (),
+    pipeline_absent::<15> as *const (),
+]);
+
+extern "system" fn pipeline_query(
+    _this: *const Object,
+    _iid: *const [u8; 16],
+    out: *mut *const Object,
+) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    unsafe { *out = std::ptr::null() };
+    E_NOINTERFACE
+}
+
+extern "system" fn pipeline_add_ref(this: *const Object) -> u32 {
+    unsafe { &*this }.refs.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
+extern "system" fn pipeline_release(this: *const Object) -> u32 {
+    unsafe { &*this }.refs.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) - 1
+}
+
+/// `GetDevice` on a pipeline: the device that made it.
+extern "system" fn pipeline_parent_device(
+    this: *const Object,
+    iid: *const [u8; 16],
+    out: *mut *const Object,
+) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: the title passes one of the engine's pipelines.
+    let device = unsafe { (*this.cast::<Pipeline>()).device };
+    let same = unsafe { iid.as_ref() }.is_some_and(answers);
+    if same {
+        unsafe { *out = device };
+        S_OK
+    } else {
+        unsafe { *out = std::ptr::null() };
+        E_NOINTERFACE
+    }
+}
+
+fn pipeline_absent<const N: usize>(_this: *const Object) -> i32 {
+    static SAID: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if SAID.set(true).is_ok() {
+        eprintln!("victory-vulkan: pipeline slot {N:#x} answers E_NOTIMPL");
+    }
+    E_NOTIMPL
+}
+
+/// `CreateGraphicsPipelineState`, the device's offset 0x50.
+///
+/// The step after the descriptors on the measured path: with the resources
+/// and the views answered, the title starts building the pipelines its frames
+/// draw with. `victory_gpu::pipeline::create_graphics` answers it by copying
+/// each stage's bytecode out of the description and handing out a pipeline
+/// object that carries them, and the engine does the same - the stages are
+/// what a command list reads back when it binds one, and the SPIR-V
+/// translation of each is the render module's job, which the stage names are
+/// kept for.
+extern "system" fn create_graphics_pipeline_state(
+    this: *const Device,
+    desc: *const GraphicsHead,
+    _iid: *const [u8; 16],
+    out: *mut This,
+) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let Some(&desc) = (unsafe { desc.as_ref() }) else {
+        unsafe { *out = std::ptr::null() };
+        return E_INVALIDARG;
+    };
+    tracing::debug!(root = ?desc.root, "CreateGraphicsPipelineState");
+    let mut stages: [Option<Stage>; 5] = [None, None, None, None, None];
+    let mut given = 0;
+    for (index, stage) in GRAPHICS_STAGES.iter().enumerate() {
+        let bytecode = desc.stages[index];
+        if let Some(container) = copy_stage(bytecode.code, bytecode.size) {
+            stages[index] = Some(Stage {
+                name: stage,
+                container,
+            });
+            given += 1;
+        }
+    }
+    tracing::debug!(
+        given,
+        bytes = stages
+            .iter()
+            .flatten()
+            .map(|s| s.container.len())
+            .sum::<usize>(),
+        "graphics pipeline stages copied"
+    );
+    let pipeline = Box::into_raw(Box::new(Pipeline {
+        object: Object::new(&PIPELINE_FUNCTIONS),
+        device: this as *const Object,
+        stages,
+    }));
+    unsafe { *out = pipeline.cast::<Object>() };
+    S_OK
+}
+
+/// `CreateComputePipelineState`, the device's offset 0x58.
+extern "system" fn create_compute_pipeline_state(
+    this: *const Device,
+    desc: *const ComputeHead,
+    _iid: *const [u8; 16],
+    out: *mut This,
+) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let Some(&desc) = (unsafe { desc.as_ref() }) else {
+        unsafe { *out = std::ptr::null() };
+        return E_INVALIDARG;
+    };
+    tracing::debug!(root = ?desc.root, "CreateComputePipelineState");
+    let container = copy_stage(desc.stage.code, desc.stage.size).unwrap_or_default();
+    let stages = [
+        Some(Stage {
+            name: "compute",
+            container,
+        }),
+        None,
+        None,
+        None,
+        None,
+    ];
+    let pipeline = Box::into_raw(Box::new(Pipeline {
+        object: Object::new(&PIPELINE_FUNCTIONS),
+        device: this as *const Object,
+        stages,
+    }));
+    unsafe { *out = pipeline.cast::<Object>() };
+    S_OK
+}
+
 /// A view the title bound to a descriptor, kept so the pipeline stage and the
 /// draws read which resource and which view description it was.
 #[derive(Clone, Copy, Debug)]
@@ -2193,8 +2418,8 @@ static FUNCTIONS: Table<SLOTS> = Table([
     node_count as *const (),
     create_command_queue as *const (),
     create_command_allocator as *const (),
-    absent::<10> as *const (),
-    absent::<11> as *const (),
+    create_graphics_pipeline_state as *const (),
+    create_compute_pipeline_state as *const (),
     absent::<12> as *const (),
     absent::<13> as *const (),
     create_descriptor_heap as *const (),
@@ -2751,6 +2976,8 @@ mod tests {
         assert_eq!(resource.desc.width, 4096, "the shape is the buffer of its width");
     }
 }
+
+
 
 
 
