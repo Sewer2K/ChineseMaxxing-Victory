@@ -66,6 +66,8 @@ pub const E_NOINTERFACE: i32 = 0x8000_4002_u32 as i32;
 /// A method the engine has not translated yet. The title's own failure code
 /// for a missing method, so a log reads the same either way.
 pub const E_NOTIMPL: i32 = 0x8000_4001_u32 as i32;
+/// No memory for the descriptor heap's descriptors.
+pub const E_OUTOFMEMORY: i32 = 0x8007_000e_u32 as i32;
 /// An unspecified failure: what `Map` answers for a range the engine cannot
 /// hand the CPU, the way D3D12 refuses an unmappable resource.
 pub const E_FAIL: i32 = 0x8000_4005_u32 as i32;
@@ -79,6 +81,7 @@ pub const E_FAIL: i32 = 0x8000_4005_u32 as i32;
 /// (`#0 ... +0x247870d`, reading past the object). `victory_gpu::device::Device`
 /// is `size_of == 0x58` for the same reason, and asserts it. The engine's
 /// object carries the identical body so the two answers are byte-compatible.
+#[repr(C)]
 pub struct Device {
     pub object: Object,
     /// GPU address of a null constant buffer; none yet.
@@ -167,26 +170,48 @@ struct HeapDesc {
     nodes: u32,
 }
 
+/// The title reads the object's first field as its table. `repr(C)` keeps
+/// that true; `repr(Rust)` is free to put the fields in any order, and a run
+/// proved it did - a heap came back with a zero first field and the title's
+/// `call [rax + 0x48]` on it read address 0x48.
+#[repr(C)]
 pub struct DescriptorHeap {
     object: Object,
+    /// The device that made the heap, for the title's `GetDevice` on it.
+    device: *const Object,
     desc: HeapDesc,
     /// The first descriptor, in memory the engine owns.
     start: u64,
+    /// The block the engine took for it, when the title asked for none.
+    owned: Option<*mut u8>,
+}
+
+impl Drop for DescriptorHeap {
+    fn drop(&mut self) {
+        if let Some(at) = self.owned.take() {
+            let size = increment_of(self.desc.kind) * u64::from(self.desc.count.max(1));
+            if let Ok(layout) = std::alloc::Layout::from_size_align(size as usize, 16) {
+                // SAFETY: the block was allocated by `host_block` with this
+                // layout, and the heap is dropped once its work is done.
+                unsafe { std::alloc::dealloc(at, layout) };
+            }
+        }
+    }
 }
 
 static HEAP_FUNCTIONS: Table<24> = Table([
     heap_query as *const (),
     heap_add_ref as *const (),
     heap_release as *const (),
-    allocator_absent::<3> as *const (),
-    allocator_absent::<4> as *const (),
-    allocator_absent::<5> as *const (),
-    allocator_absent::<6> as *const (),
-    allocator_absent::<7> as *const (),
-    allocator_absent::<8> as *const (),
-    allocator_ignore as *const (),
-    allocator_absent::<10> as *const (),
-    allocator_absent::<11> as *const (),
+    heap_absent::<3> as *const (),
+    heap_absent::<4> as *const (),
+    heap_absent::<5> as *const (),
+    heap_absent::<6> as *const (),
+    heap_parent_device as *const (),
+    heap_desc as *const (),
+    heap_cpu_handle as *const (),
+    heap_gpu_handle as *const (),
+    heap_absent::<11> as *const (),
     allocator_absent::<12> as *const (),
     allocator_absent::<13> as *const (),
     allocator_absent::<14> as *const (),
@@ -391,6 +416,24 @@ extern "system" fn heap_release(this: *const Object) -> u32 {
 /// the D3D12 console's served-up size.
 const DESCRIPTOR_BYTES: u64 = 32;
 
+/// Bytes per descriptor by heap kind (views, samplers, render targets,
+/// depth).
+///
+/// The heap's size is this times its count. It was a constant 32 for every
+/// kind, which made a heap of render-target or depth-stencil views four
+/// times too small: the title writes a descriptor record at
+/// `start + index * increment`, so its write ran off the end of the block
+/// into memory the allocator reserved and never committed
+/// (`0xc0000005` at +0x1f770b3, with five heaps made and their handles read
+/// back fine).
+const INCREMENTS: [u64; 4] = [32, 16, 128, 128];
+
+/// The bytes per descriptor of `kind`, or the view heap's for a kind the
+/// console has no size for.
+fn increment_of(kind: u32) -> u64 {
+    INCREMENTS.get(kind as usize).copied().unwrap_or(DESCRIPTOR_BYTES)
+}
+
 /// `CreateReservedResource`-family: a resource over an address the title
 /// already owns.
 ///
@@ -410,7 +453,6 @@ extern "system" fn create_at_address(
     _iid: *const [u8; 16],
     out: *mut This,
 ) -> i32 {
-    eprintln!("victory-vulkan: create_at_address this={this:?} address={address:#x} desc={desc:?} out={out:?}");
     if out.is_null() {
         return E_POINTER;
     }
@@ -469,7 +511,7 @@ extern "system" fn descriptor_increment_size(_this: *const Device, kind: u32) ->
 }
 
 extern "system" fn create_descriptor_heap(
-    _this: *const Device,
+    this: *const Device,
     desc_ptr: *const HeapDesc,
     _iid: *const [u8; 16],
     out: *mut This,
@@ -479,32 +521,123 @@ extern "system" fn create_descriptor_heap(
     }
     // SAFETY: the title passes a description (null is tolerated).
     let Some(&desc) = (unsafe { desc_ptr.as_ref() }) else {
+        // The title reads what this slot hands out whoever answers, so a
+        // refused call still answers with a pointer it can test: null.
+        unsafe { *out = std::ptr::null() };
         return E_INVALIDARG;
     };
     called::<15>("CreateDescriptorHeap", S_OK);
-    tracing::debug!(?desc, "CreateDescriptorHeap");
-    let size = DESCRIPTOR_BYTES * u64::from(desc.count.max(1));
+    eprintln!("victory-vulkan: CreateDescriptorHeap kind={} count={} placed-ish", desc.kind, desc.count);
+    let size = increment_of(desc.kind) * u64::from(desc.count.max(1));
     // The placement description a newer title appends to its plain one.
     let placement = unsafe { desc_ptr.add(1).cast::<Placement>().read_unaligned() };
     let placed = placement.address != 0 && placement.size == size;
     let start = if placed {
         if placement.address.checked_add(size).is_none() {
+            unsafe { *out = std::ptr::null() };
             return E_INVALIDARG;
         }
         placement.address
     } else {
-        // The engine's own memory, which the descriptor module owns: the
-        // address is taken from a mapped block the heap's descriptors go in.
-        0
+        // The engine's own memory, which the descriptor module owns. The
+        // console is one memory, so a block of the host's is an address the
+        // GPU reaches directly; it is taken here and freed when the heap is
+        // dropped.
+        let Some(at) = host_block(size) else {
+            unsafe { *out = std::ptr::null() };
+            return E_OUTOFMEMORY;
+        };
+        at
     };
     tracing::debug!(start, placed, "descriptor heap address");
     let heap = Box::into_raw(Box::new(DescriptorHeap {
         object: Object::new(&HEAP_FUNCTIONS),
+        device: this as *const Object,
         desc,
         start,
+        /// A block of the host's, taken when the title asked for none: the
+        /// console is one memory, so its address is the GPU's too.
+        owned: if placed { None } else { Some(start as *mut u8) },
     }));
     unsafe { *out = heap.cast::<Object>() };
     S_OK
+}
+
+/// `GetDevice` on a heap: the device that made it.
+extern "system" fn heap_parent_device(
+    this: *const Object,
+    iid: *const [u8; 16],
+    out: *mut *const Object,
+) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: the title passes one of the engine's heaps.
+    let device = unsafe { (*this.cast::<DescriptorHeap>()).device };
+    let same = unsafe { iid.as_ref() }.is_some_and(answers);
+    if same {
+        unsafe { *out = device };
+        S_OK
+    } else {
+        unsafe { *out = std::ptr::null() };
+        E_NOINTERFACE
+    }
+}
+
+/// `GetDesc` on a heap: the description it was made from.
+extern "system" fn heap_desc(this: *const Object, out: *mut HeapDesc) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: the title passes one of the engine's heaps.
+    let heap = unsafe { &*this.cast::<DescriptorHeap>() };
+    unsafe { *out = heap.desc };
+    S_OK
+}
+
+/// `GetCPUDescriptorHandleForHeapStart`, the heap's offset 0x48.
+///
+/// The title reads the first descriptor's address straight out of the heap it
+/// just made and compares it with its own expectation, so the answer is the
+/// address the heap's first descriptor lives at - the same value at 0x50,
+/// because the console is one memory and a CPU address is a GPU address.
+///
+/// This slot was absent, and the title's `int3` at +0x1cf336c is exactly that
+/// comparison: the answer came back as a failure code instead of an address.
+extern "system" fn heap_cpu_handle(this: *const Object) -> u64 {
+    // SAFETY: the title passes one of the engine's heaps.
+    unsafe { (*this.cast::<DescriptorHeap>()).start }
+}
+
+/// `GetGPUDescriptorHandleForHeapStart`, the heap's offset 0x50: the same
+/// address, read as the GPU sees it.
+extern "system" fn heap_gpu_handle(this: *const Object) -> u64 {
+    // SAFETY: as above.
+    unsafe { (*this.cast::<DescriptorHeap>()).start }
+}
+
+fn heap_absent<const N: usize>(_this: *const Object) -> i32 {
+    static SAID: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if SAID.set(true).is_ok() {
+        eprintln!("victory-vulkan: heap slot {N:#x} answers E_NOTIMPL");
+    }
+    E_NOTIMPL
+}
+
+/// A block of the host's memory, `size` bytes, for a descriptor heap's
+/// descriptors. The console is one memory, so a host address is an address the
+/// GPU reaches directly; the block is freed by [`DescriptorHeap`]'s drop.
+pub fn host_block(size: u64) -> Option<u64> {
+    if size == 0 {
+        return None;
+    }
+    let layout = std::alloc::Layout::from_size_align(size as usize, 16).ok()?;
+    // SAFETY: a layout of this size and alignment, freed by the same path.
+    let at = unsafe { std::alloc::alloc(layout) };
+    if at.is_null() {
+        return None;
+    }
+    Some(at as u64)
 }
 
 /// What a newer title appends to its plain heap description: an address for
@@ -594,6 +727,7 @@ extern "system" fn statistics(
 /// as COM, a table that begins with IUnknown, and a kind. What it can do yet is
 /// answer; the slots it does not answer log their offsets, so the next method
 /// the title needs is measured rather than guessed.
+#[repr(C)]
 pub struct Queue {
     object: Object,
     kind: u32,
@@ -710,6 +844,7 @@ struct QueueDesc {
 /// object like the queue is, with a value the title signals and waits on and
 /// an event the wait can block on, matching what
 /// `victory_gpu::fence` answers.
+#[repr(C)]
 pub struct Fence {
     object: Object,
     value: std::sync::atomic::AtomicU64,
@@ -802,6 +937,7 @@ extern "system" fn create_fence(
 /// answers it by handing out an object that keeps its kind and nothing else:
 /// a list is created on top of it later, and it holds no queues itself. The
 /// engine's allocator is the same shape.
+#[repr(C)]
 pub struct Allocator {
     object: Object,
     kind: u32,
@@ -861,6 +997,7 @@ extern "system" fn create_command_allocator(
 /// title records into and later close()s. The engine's list is the same shape
 /// for now: the object and its kind, with the recording slots answering
 /// E_NOTIMPL and logging their offsets.
+#[repr(C)]
 pub struct List {
     object: Object,
     /// The device that made the list, for the title's `GetDevice` on it.
@@ -1445,7 +1582,6 @@ extern "system" fn create_committed_resource(
     // The engine's device, which owns the resource that is built from it.
     // A null `this` has no engine, and the description still says whether the
     // shape is one the engine can build: that is the contract this slot has.
-    eprintln!("victory-vulkan: CreateCommittedResource this={this:?} dim={} w={} h={}", desc.dimension, desc.width, desc.height);
     let engine = (!this.is_null()).then(|| unsafe { (*this).engine.clone() });
     let bytes = desc.as_shape_bytes();
     tracing::debug!(?shape, ?bytes, "CreateCommittedResource");
@@ -1474,6 +1610,7 @@ extern "system" fn create_committed_resource(
 /// past the header is the body, at the offsets it always reads them at: the
 /// GPU address at +0x18, which is why `victory_gpu::resource::Resource` is
 /// built the same way.
+#[repr(C)]
 pub struct Resource {
     object: Object,
     /// The device that made the resource, for the title's `GetDevice` on it.
@@ -2275,6 +2412,8 @@ mod tests {
         assert_eq!(resource.desc.width, 4096, "the shape is the buffer of its width");
     }
 }
+
+
 
 
 
