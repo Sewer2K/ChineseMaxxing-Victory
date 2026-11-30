@@ -27,7 +27,22 @@ rem   victory-play.cmd nowidemerge     A/B: turn off multi-thread shader-write m
 rem   victory-play.cmd nojoinparts     A/B: turn off 16-part submission joining (back to 8)
 rem   victory-play.cmd nojoinlists     A/B: turn off 128-list submission joining (back to 48)
 rem   victory-play.cmd join256         A/B: join up to 256 submission lists instead of 128
-rem   victory-play.cmd slot512         A/B: evict 512 MB per sweep instead of 256 under texture pressure
+rem   victory-play.cmd landskip        A/B: skip fetches an earlier landing already holds
+rem   victory-play.cmd copyskip        A/B: title memcpy/memset writes beside the guards (no protection change)
+rem   victory-play.cmd storeskip       A/B: faulting stores done beside the guards
+rem   victory-play.cmd constants       A/B: constants heap in place (renderer port 1)
+rem   victory-play.cmd learnsites      run 1 of 2: learn write sites into E:\victory\write-sites.txt
+rem   victory-play.cmd usesites        run 2 of 2: apply the learned write sites
+rem   victory-play.cmd norefused       A/B: turn off kernel-refused write-watch caching (upstream #2834)
+rem   victory-play.cmd keysfile        inject keys from E:\victory\keys.txt (append "Enter" at the prompt)
+rem   victory-play.cmd nocardkb        A/B: back to comparing card copies from 64 KB
+rem   victory-play.cmd nocopyskip      A/B: back to default guarded copies
+rem   victory-play.cmd nostoreskip     A/B: turn off look-first stores
+rem   victory-play.cmd cardstep1       A/B: GPU-side fills only (no card copies): fewer GPU commands
+rem   victory-play.cmd rocheck         verify GPU read-only clipping (keeps old full ranges, warns on violations)
+rem   victory-play.cmd noroskip        A/B: GPU read-only clipping OFF (old behaviour)
+rem   victory-play.cmd roskip          A/B: GPU read-only clipping ON (default in the new build)
+rem   victory-play.cmd texkeep0        A/B: older idle-texture eviction rule (free VRAM room sooner)
 rem
 rem Words go together in any order: victory-play.cmd balanced framegen fps60
 rem F1 in the game: settings (saves, restarts). F3: the numbers overlay.
@@ -61,6 +76,11 @@ set "SW_MAPRUNS= --set VICTORY_MAP_RUNS=1"
 set "SW_WIDEMERGE= --set VICTORY_WIDE_MERGE=1"
 set "SW_JOINPARTS= --set VICTORY_JOIN_PARTS=16"
 set "SW_JOINLISTS= --set VICTORY_JOIN_LISTS=128"
+set "SW_REFUSED= --set VICTORY_REFUSED_KEEP=1"
+set "SW_CARDKB= --set VICTORY_CARD_BUFFERS_MIN_KB=1024"
+set "SW_COPYSKIP= --set VICTORY_COPY_BESIDE=1"
+set "SW_STORESKIP= --set VICTORY_STORE_BESIDE=1"
+set "SW_NARROW= --set VICTORY_NARROW_BARRIERS=groups"
 set "MORE="
 set "PRELOAD="
 :words
@@ -95,10 +115,30 @@ if /i "%~1"=="nojoinparts" set "SW_JOINPARTS="
 if /i "%~1"=="nojoinlists" set "SW_JOINLISTS="
 if /i "%~1"=="join256" set "SW_JOINLISTS= --set VICTORY_JOIN_LISTS=256"
 if /i "%~1"=="slot512" set "MORE=%MORE% --set VICTORY_SLOT_EVICT_MB=512"
+if /i "%~1"=="landskip" set "MORE=%MORE% --set VICTORY_LAND_SKIP=1"
+if /i "%~1"=="nocopyskip" set "SW_COPYSKIP="
+if /i "%~1"=="nostoreskip" set "SW_STORESKIP="
+if /i "%~1"=="constants" set "MORE=%MORE% --set VICTORY_PORT_CONSTANTS=1"
+if /i "%~1"=="learnsites" set "MORE=%MORE% --set VICTORY_WRITE_SITES=E:\victory\write-sites.txt"
+if /i "%~1"=="usesites" set "MORE=%MORE% --set VICTORY_WRITE_SITES=E:\victory\write-sites.txt"
+if /i "%~1"=="norefused" set "SW_REFUSED="
+if /i "%~1"=="keysfile" set "MORE=%MORE% --set VICTORY_KEYS_FILE=E:\victory\keys.txt"
+if /i "%~1"=="nocardkb" set "SW_CARDKB="
+if /i "%~1"=="nonarrow" set "SW_NARROW="
+if /i "%~1"=="cardstep1" set "MORE=%MORE% --set VICTORY_CARD_STEPS=1"
+if /i "%~1"=="rocheck" set "MORE=%MORE% --set VICTORY_GPU_RO_CHECK=1"
+if /i "%~1"=="noroskip" set "MORE=%MORE% --set VICTORY_GPU_RO_SKIP=0"
+if /i "%~1"=="roskip" set "MORE=%MORE% --set VICTORY_GPU_RO_SKIP=1"
+if /i "%~1"=="texkeep0" set "MORE=%MORE% --set VICTORY_TEXTURE_KEEP=0"
+if /i "%~1"=="narrow" set "MORE=%MORE% --set VICTORY_NARROW_BARRIERS=1"
+if /i "%~1"=="narrowplace" set "MORE=%MORE% --set VICTORY_NARROW_BARRIERS=place"
+if /i "%~1"=="narrowgroups" set "MORE=%MORE% --set VICTORY_NARROW_BARRIERS=groups"
+if /i "%~1"=="narrowlegacy" set "MORE=%MORE% --set VICTORY_NARROW_BARRIERS=legacy"
+if /i "%~1"=="narrowsync" set "MORE=%MORE% --set VICTORY_NARROW_BARRIERS=sync"
 shift /1
 goto words
 :words_done
-set "MORE=%SW_MAPRUNS%%SW_WIDEMERGE%%SW_JOINPARTS%%SW_JOINLISTS%%MORE%"
+set "MORE=%SW_MAPRUNS%%SW_WIDEMERGE%%SW_JOINPARTS%%SW_JOINLISTS%%SW_REFUSED%%SW_CARDKB%%SW_COPYSKIP%%SW_STORESKIP%%SW_NARROW%%MORE%"
 
 echo Starting: victory.exe play %CONSOLE% --dlss %DLSS% %FRAMEGEN% --fg-type %FGTYPE% --fps %FPS% %MORE% --set VICTORY_HOST_WAVE=32 --set VICTORY_DLSS_MODE=quality %PRELOAD%
 echo Logs and settings: %VICTORY_HOME%\logs and %VICTORY_HOME%\victory-settings.txt

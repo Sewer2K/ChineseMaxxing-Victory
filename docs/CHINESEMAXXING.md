@@ -25,8 +25,9 @@ only the pieces listed below. No game assets are included.
    `VICTORY_HOST_WAVE=32` and DLSS Quality through `--set`, and offer words such
    as `framegen` and `preload`. The four measured-best CPU/copy switches are
    **on by default** (`VICTORY_MAP_RUNS=1`, `VICTORY_WIDE_MERGE=1`,
-   `VICTORY_JOIN_PARTS=16`, `VICTORY_JOIN_LISTS=128`), so plain
-   `victory-play.cmd` is the tuned configuration. Graphics are untouched.
+   `VICTORY_JOIN_PARTS=16`, `VICTORY_JOIN_LISTS=128`,
+   `VICTORY_REFUSED_KEEP=1`), so plain `victory-play.cmd` is the tuned
+   configuration. `norefused` turns the last one off. Graphics are untouched.
 3. **E: by default.** `victory-core/config.rs`, `apps/victory/src/play.rs` and
    `host/menu.rs` use `E:\victory` for cache, saves and settings so nothing game
    related is written to C:.
@@ -45,7 +46,13 @@ only the pieces listed below. No game assets are included.
    source changes. With all four on, long stutter spikes were much reduced and
    settled in-game frames measured ~21-22 fps median (~45-47 ms) versus
    ~16-17 fps (~60 ms) before.
-6. **Prewarm/preload workflow.** `victory-shaders.cmd` / `play --preload` and
+6. **Layer source fixes.** A prefix-max index for the asked-ahead write-watch
+   ranges (`watch.rs`) and the upstream #2834 refused-range cache and #2971
+   coalesced page parts. A matched 5-minute A/B of #2834 on a heavy populated
+   scene (~7.5k draws, same build and switches otherwise) improved in-game
+   median from 6.3 to 6.8 fps, prep from 38.9 to 35.2 ms, and >200 ms windows
+   from 32.7% to 13.2%.
+7. **Prewarm/preload workflow.** `victory-shaders.cmd` / `play --preload` and
    `victory.exe warm --used` are used before play. They produced 3,800 warmed
    pipelines and 15,958/15,978 cached load-time pipelines on this machine.
 
