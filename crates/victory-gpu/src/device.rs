@@ -93,6 +93,23 @@ pub(crate) fn is_device(iid: *const Iid) -> bool {
     object::is(iid, &[IID]) || object::is(iid, &LEVEL_IIDS)
 }
 
+/// The device interface id and every newer level's, as the D3D12 back end
+/// answers them. Another back end that answers the same interface family
+/// checks its own id against these rather than re-deriving them, so the two
+/// answer types are interchangeable at the seam.
+pub const DEVICE_IIDS: [Iid; 10] = [
+    IID,
+    LEVEL_IIDS[0],
+    LEVEL_IIDS[1],
+    LEVEL_IIDS[2],
+    LEVEL_IIDS[3],
+    LEVEL_IIDS[4],
+    LEVEL_IIDS[5],
+    LEVEL_IIDS[6],
+    LEVEL_IIDS[7],
+    LEVEL_IIDS[8],
+];
+
 /// The interface version these layouts were checked against (2.4). Both
 /// Minecraft (March 2022) and the title (April 2026) pass it.
 pub const CHECKED_VERSION: u32 = 0x0002_0004;

@@ -135,6 +135,7 @@ if /i "%~1"=="narrowplace" set "MORE=%MORE% --set VICTORY_NARROW_BARRIERS=place"
 if /i "%~1"=="narrowgroups" set "MORE=%MORE% --set VICTORY_NARROW_BARRIERS=groups"
 if /i "%~1"=="narrowlegacy" set "MORE=%MORE% --set VICTORY_NARROW_BARRIERS=legacy"
 if /i "%~1"=="narrowsync" set "MORE=%MORE% --set VICTORY_NARROW_BARRIERS=sync"
+if /i "%~1"=="vkbackend" set "MORE=%MORE% --set VICTORY_BACKEND=vulkan"
 shift /1
 goto words
 :words_done
