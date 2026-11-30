@@ -62,6 +62,12 @@ PATCHES = {
             0x4F2A483: (bytes.fromhex("4881fa00000020"), bytes.fromhex("4881fa00000010")),
         },
     },
+    "flush-nop": {
+        "description": "Skip the descriptor-heap clwb write-back loop (RVA 0x4ECC830). On x86 PC the heap is coherent and the layer mirrors descriptors into D3D12 heaps; the clwb loop is redundant. Byte-checked and reversible.",
+        "bytes": {
+            0x4ECC830: (bytes.fromhex("4883ec2849"), bytes.fromhex("c3cccccccc")),
+        },
+    },
 }
 
 
